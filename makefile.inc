@@ -3,6 +3,28 @@
 # app_name: The name of the application to be installed
 # instance_name: The name of the instance to be installed, this is generally the main FQDN used and will be used in naming the systemd units and for variabled data paths
 # nginx_server_name: The server_name in the nginx file. This controls for what virtual host this site shall be served.
+#
+## Optional overrides (defaults match the original Django layout)
+# share_root: where the app's venv + wheel install live, per app_name (default /usr/local/share/django)
+# etc_root:   where per-instance config lives (default /usr/local/etc/django)
+# var_root:   where per-instance state lives (default /var/local/django)
+# var_dirs:   subdirectories of var_root/instance_name to create and to back up/restore (default: db media)
+#
+## Optional web layer (nginx + Django collectstatic)
+# Auto-detected, not flag-gated: a root nginx.conf triggers nginx site setup in
+# `prepare`; an app_name/manage.py triggers `collectstatic` in `build`. Non-Django,
+# non-web apps (e.g. a periodic sync script) simply don't ship either file.
+
+share_root ?= /usr/local/share/django
+etc_root ?= /usr/local/etc/django
+var_root ?= /var/local/django
+var_dirs ?= db media
+
+# Where `update-sepideploy` pulls from. Override in the including Makefile
+# once sepideploy has a shared remote; defaults to the local checkout used
+# to bootstrap this toolkit.
+sepideploy_remote ?= $(HOME)/raf/sepideploy
+sepideploy_ref ?= main
 
 tmp_dir=/tmp/$(app_name)_$(instance_name)
 python_sources := $(shell find $(app_name) -type f -name '*.py' -o -name '*.html' -o -name '*.css' -o -name '*.js')
@@ -29,30 +51,37 @@ dist/transitive_dependencies: requirements.txt
 	touch dist/transitive_dependencies
 
 # Create the .whl package (and dist/build file used for make to know when to rebuild)
+# collectstatic only runs if the project looks like a Django app (has manage.py).
 .PHONY: build
 build: dist/build
 dist/build : $(python_sources) pyproject.toml MANIFEST.in dist/transitive_dependencies
 	. venv/bin/activate
-#	cd $(app_name) && ./manage.py compilescss ; cd -
-	cd $(app_name) && python3 manage.py collectstatic --no-input ; cd - # --ignore=*.scss
+	if [ -f $(app_name)/manage.py ]; then
+		cd $(app_name) && python3 manage.py collectstatic --no-input
+		cd -
+	fi
 	python3 -m pip wheel . -w dist/packages
 	touch dist/build
 
 # Does the initial preparation and installation on server
+# nginx.conf is only shipped/configured if the project has one.
 .PHONY: prepare
 prepare: dist/prepared
 dist/prepared : dist/build
 	ssh $(install_host) rm -rf $(tmp_dir)
 	ssh $(install_host) mkdir $(tmp_dir)
-	scp nginx.conf $(app_name)*@.* $(install_host):$(tmp_dir)
-	ssh $(install_host) "sudo bash -s $(app_name) $(instance_name) $(nginx_server_name) $(CLOBBER_NGINX_CONF) $(CLOBBER_SYSTEMD_CONF)" < sepideploy/deploy_prepare.sh
+	if [ -f nginx.conf ]; then
+		scp nginx.conf $(install_host):$(tmp_dir)/
+	fi
+	scp $(app_name)*@.* $(install_host):$(tmp_dir)/
+	ssh $(install_host) "sudo bash -s $(app_name) $(instance_name) $(nginx_server_name) $(CLOBBER_NGINX_CONF) $(CLOBBER_SYSTEMD_CONF) $(share_root) $(etc_root) $(var_root) $(var_dirs)" < sepideploy/deploy_prepare.sh
 	date > dist/prepared
 
 # Install the package and transitive dependencies on the target machine, then restart
 .PHONY: update
 update: dist/prepared dist/build
 	rsync -r dist/packages $(install_host):$(tmp_dir)/
-	ssh $(install_host) "sudo bash -s $(app_name) $(instance_name) $(pip_args)" < sepideploy/deploy_update.sh
+	ssh $(install_host) "sudo bash -s $(app_name) $(instance_name) $(pip_args) $(share_root)" < sepideploy/deploy_update.sh
 	$(MAKE) restart
 
 # Restart the application service
@@ -63,26 +92,35 @@ restart:
 .PHONY: manage
 manage:
 	ssh $(install_host) \
-	"sudo -u www-data DJANGO_CONFIGURATION=Prod DJANGO_INSTANCE=$(instance_name) /usr/local/share/django/$(app_name)/venv/bin/$(app_name)-manage $(COMMAND)"
+	"sudo -u www-data DJANGO_CONFIGURATION=Prod DJANGO_INSTANCE=$(instance_name) $(share_root)/$(app_name)/venv/bin/$(app_name)-manage $(COMMAND)"
 
 .PHONY: upload-var
 upload-var:
-	scp -r media db $(install_host):$(tmp_dir)
+	scp -r $(var_dirs) $(install_host):$(tmp_dir)
+
+# Pull in the latest sepideploy toolkit (this file + deploy scripts), which
+# was installed into this repo as a git subtree at sepideploy/.
+.PHONY: update-sepideploy
+update-sepideploy:
+	git subtree pull --prefix=sepideploy $(sepideploy_remote) $(sepideploy_ref) --squash
 
 ## ── Backup & restore ─────────────────────────────────────────────────────────
-remote_var_dir=/var/local/django/$(instance_name)
+# Operates over $(var_dirs) (default: db media). Set var_dirs = <your dirs> in
+# the including Makefile, or leave empty to disable these targets entirely.
+remote_var_dir=$(var_root)/$(instance_name)
 remote_backup_dir=$(remote_var_dir)/backups
 local_backup_dir=dist/backups
 
-# Create a timestamped backup of db + media on the server.
+# Create a timestamped backup of var_dirs on the server.
 # Stops the service before archiving; always restarts it on exit (even on error).
 # Note: if the service was already stopped, stop returning non-zero is ignored (|| true).
 .PHONY: backup
 backup:
 	set -e
+	[ -n "$(var_dirs)" ] || { echo "var_dirs is empty; nothing to back up. Set var_dirs in your Makefile."; exit 1; }
 	ssh $(install_host) 'sudo systemctl stop $(app_name)@$(instance_name).service || true'
 	trap 'ssh $(install_host) "sudo systemctl start $(app_name)@$(instance_name).service"' EXIT
-	ssh $(install_host) 'sudo mkdir -p $(remote_backup_dir) && ts=$$(date +%Y%m%d_%H%M%S) && fname=backup_$(instance_name)_$${ts}.tar.gz && sudo tar -czf $(remote_backup_dir)/$$fname -C $(remote_var_dir) db media && echo "==> Backup: $(remote_backup_dir)/$$fname"'
+	ssh $(install_host) 'sudo mkdir -p $(remote_backup_dir) && ts=$$(date +%Y%m%d_%H%M%S) && fname=backup_$(instance_name)_$${ts}.tar.gz && sudo tar -czf $(remote_backup_dir)/$$fname -C $(remote_var_dir) $(var_dirs) && echo "==> Backup: $(remote_backup_dir)/$$fname"'
 
 # List backups available on the server.
 .PHONY: list-backups
@@ -105,7 +143,7 @@ download-backup:
 	mv $(local_backup_dir)/$$_bk.tmp $(local_backup_dir)/$$_bk
 	echo "==> Saved to $(local_backup_dir)/$$_bk"
 
-# Restore a backup into the local dev environment (replaces db/ and media/).
+# Restore a backup into the local dev environment (replaces var_dirs).
 # Defaults to the latest file in $(local_backup_dir)/; use BACKUP=<filename> to pick one.
 # Asks for confirmation before overwriting local data.
 .PHONY: restore-local
@@ -116,22 +154,23 @@ restore-local:
 		_bk=$$(ls -t $(local_backup_dir)/ 2>/dev/null | head -1)
 	fi
 	test -n "$$_bk" || { echo "No local backup found in $(local_backup_dir)/. Run 'make download-backup' first."; exit 1; }
-	echo "WARNING: This will replace your local db/ and media/ with: $$_bk"
+	echo "WARNING: This will replace your local $(var_dirs) with: $$_bk"
 	printf 'Type "restore $(instance_name)" to confirm: '
 	read _confirm
 	test "$$_confirm" = "restore $(instance_name)" || { echo "Aborted."; exit 1; }
 	tar -xzf $(local_backup_dir)/$$_bk -C .
 	echo "==> Restored from $$_bk"
 
-# Push local db/ and media/ to the server (DESTRUCTIVE: overwrites production data).
+# Push local var_dirs to the server (DESTRUCTIVE: overwrites production data).
 # Takes a server-side backup first, then stops the service, uploads via tmp dir,
 # fixes ownership, and always restarts on exit.
 # Asks for confirmation before proceeding.
 .PHONY: push-to-server
 push-to-server:
 	set -e
+	[ -n "$(var_dirs)" ] || { echo "var_dirs is empty; nothing to push. Set var_dirs in your Makefile."; exit 1; }
 	echo "WARNING: This will OVERWRITE $(instance_name) production data on $(install_host)"
-	echo "with your local db/ and media/ directories. This cannot be undone."
+	echo "with your local $(var_dirs) directories. This cannot be undone."
 	printf 'Type "overwrite $(instance_name)" to confirm: '
 	read _confirm
 	test "$$_confirm" = "overwrite $(instance_name)" || { echo "Aborted."; exit 1; }
@@ -139,10 +178,9 @@ push-to-server:
 	$(MAKE) backup
 	ssh $(install_host) 'sudo systemctl stop $(app_name)@$(instance_name).service || true'
 	trap 'ssh $(install_host) "sudo systemctl start $(app_name)@$(instance_name).service"' EXIT
-	ssh $(install_host) 'mkdir -p $(tmp_dir)/db $(tmp_dir)/media'
-	rsync -av db/ $(install_host):$(tmp_dir)/db/
-	rsync -av media/ $(install_host):$(tmp_dir)/media/
-	ssh $(install_host) 'sudo rsync -a $(tmp_dir)/db/ $(remote_var_dir)/db/ && sudo rsync -a $(tmp_dir)/media/ $(remote_var_dir)/media/ && sudo chown -R www-data:www-data $(remote_var_dir)/db $(remote_var_dir)/media && rm -rf $(tmp_dir)'
+	ssh $(install_host) 'mkdir -p $(foreach d,$(var_dirs),$(tmp_dir)/$(d))'
+	for d in $(var_dirs); do rsync -av $$d/ $(install_host):$(tmp_dir)/$$d/; done
+	ssh $(install_host) 'for d in $(var_dirs); do sudo rsync -a $(tmp_dir)/$$d/ $(remote_var_dir)/$$d/ && sudo chown -R www-data:www-data $(remote_var_dir)/$$d; done; rm -rf $(tmp_dir)'
 	echo "==> Done"
 
 # Compound: backup on server then download it locally.

@@ -1,11 +1,16 @@
 #!/bin/bash
 shopt -s nullglob
 
-export app_name=$1
-export instance_name=$2
-export server_name=$3
+app_name=$1
+instance_name=$2
+server_name=$3
 clobber_nginx=$4
 clobber_systemd=$5
+share_root=$6
+etc_root=$7
+var_root=$8
+shift 8
+var_dirs=("$@")
 
 # -n (no-clobber) unless the caller explicitly asked to overwrite. Kept
 # separate so re-pushing an nginx.conf tweak can't also silently overwrite
@@ -20,11 +25,12 @@ echo deploy_prepare $app_name, $instance_name, $server_name, clobber_nginx=$clob
 
 tmp_dir=/tmp/${app_name}_${instance_name}
 
+export app_name instance_name server_name
 export python_version=$(python3 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
 
 # prepare application
 echo "prepare application $app_name"
-mkdir -p /usr/local/share/django/${app_name}
+mkdir -p ${share_root}/${app_name}
 # Whatever *.service/*.timer units the app shipped (main service, plus any
 # companion units like periodic jobs) - no need to know their names here,
 # each unit's own RuntimeDirectory=/socket path is set up by systemd itself.
@@ -35,15 +41,23 @@ timer_units=(${tmp_dir}/*.timer)
 
 # prepare instance
 echo "prepare instance $instance_name"
-mkdir -p /usr/local/etc/django/${instance_name}
-chgrp -R www-data /usr/local/etc/django/${instance_name}
-chmod -R g+r,o-rwx /usr/local/etc/django/${instance_name}
-mkdir -p /var/local/django/${instance_name}/db
-mkdir -p /var/local/django/${instance_name}/media
-chgrp -R www-data /var/local/django/${instance_name}
-chmod -R g+rwx,o-rwx /var/local/django/${instance_name}
-envsubst '$instance_name $app_name $server_name $python_version' < ${tmp_dir}/nginx.conf > ${tmp_dir}/nginx.conf.subst
-mv ${nginx_mv_flags} ${tmp_dir}/nginx.conf.subst /etc/nginx/sites-available/${instance_name}
+mkdir -p ${etc_root}/${instance_name}
+chgrp -R www-data ${etc_root}/${instance_name}
+chmod -R g+r,o-rwx ${etc_root}/${instance_name}
+mkdir -p ${var_root}/${instance_name}
+for d in "${var_dirs[@]}"; do
+	mkdir -p ${var_root}/${instance_name}/${d}
+done
+chgrp -R www-data ${var_root}/${instance_name}
+chmod -R g+rwx,o-rwx ${var_root}/${instance_name}
+
+# nginx is only configured if the app shipped an nginx.conf (i.e. it's a web app).
+if [[ -f ${tmp_dir}/nginx.conf ]]; then
+	envsubst '$instance_name $app_name $server_name $python_version' < ${tmp_dir}/nginx.conf > ${tmp_dir}/nginx.conf.subst
+	mv ${nginx_mv_flags} ${tmp_dir}/nginx.conf.subst /etc/nginx/sites-available/${instance_name}
+	[[ ! -e /etc/nginx/sites-enabled/${instance_name} ]] && ln -s /etc/nginx/sites-{available,enabled}/${instance_name}
+fi
+
 systemctl daemon-reload
 # Enable only, don't start: at this point `make update` hasn't installed the
 # code into the venv yet (and on a first deploy, migrations haven't run
@@ -53,5 +67,4 @@ systemctl daemon-reload
 for unit in "${service_units[@]}" "${timer_units[@]}"; do
 	systemctl enable "$(basename "$unit")"
 done
-[[ ! -e /etc/nginx/sites-enabled/${instance_name} ]] && ln -s /etc/nginx/sites-{available,enabled}/${instance_name}
-cd /usr/local/share/django/${app_name} && sudo python3 -m venv venv
+cd ${share_root}/${app_name} && sudo python3 -m venv venv
