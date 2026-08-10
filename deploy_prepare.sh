@@ -1,0 +1,57 @@
+#!/bin/bash
+shopt -s nullglob
+
+export app_name=$1
+export instance_name=$2
+export server_name=$3
+clobber_nginx=$4
+clobber_systemd=$5
+
+# -n (no-clobber) unless the caller explicitly asked to overwrite. Kept
+# separate so re-pushing an nginx.conf tweak can't also silently overwrite
+# a running timer's unit file (daemon-reload on a changed .timer definition
+# recomputes its next elapse - harmless for nginx, not for an active timer).
+nginx_mv_flags=-n
+[[ "$clobber_nginx" == "1" ]] && nginx_mv_flags=
+systemd_mv_flags=-n
+[[ "$clobber_systemd" == "1" ]] && systemd_mv_flags=
+
+echo deploy_prepare $app_name, $instance_name, $server_name, clobber_nginx=$clobber_nginx, clobber_systemd=$clobber_systemd
+
+tmp_dir=/tmp/${app_name}_${instance_name}
+
+export python_version=$(python3 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
+
+# prepare application
+echo "prepare application $app_name"
+mkdir -p /usr/local/share/django/${app_name}
+# Whatever *.service/*.timer units the app shipped (main service, plus any
+# companion units like periodic jobs) - no need to know their names here,
+# each unit's own RuntimeDirectory=/socket path is set up by systemd itself.
+service_units=(${tmp_dir}/*.service)
+timer_units=(${tmp_dir}/*.timer)
+(( ${#service_units[@]} )) && mv ${systemd_mv_flags} "${service_units[@]}" /etc/systemd/system/
+(( ${#timer_units[@]} )) && mv ${systemd_mv_flags} "${timer_units[@]}" /etc/systemd/system/
+
+# prepare instance
+echo "prepare instance $instance_name"
+mkdir -p /usr/local/etc/django/${instance_name}
+chgrp -R www-data /usr/local/etc/django/${instance_name}
+chmod -R g+r,o-rwx /usr/local/etc/django/${instance_name}
+mkdir -p /var/local/django/${instance_name}/db
+mkdir -p /var/local/django/${instance_name}/media
+chgrp -R www-data /var/local/django/${instance_name}
+chmod -R g+rwx,o-rwx /var/local/django/${instance_name}
+envsubst '$instance_name $app_name $server_name $python_version' < ${tmp_dir}/nginx.conf > ${tmp_dir}/nginx.conf.subst
+mv ${nginx_mv_flags} ${tmp_dir}/nginx.conf.subst /etc/nginx/sites-available/${instance_name}
+systemctl daemon-reload
+# Enable only, don't start: at this point `make update` hasn't installed the
+# code into the venv yet (and on a first deploy, migrations haven't run
+# either), so anything triggered now - service or timer - would run against
+# a half-set-up app. Starting is a separate, deliberate step (`make restart`
+# for the main service).
+for unit in "${service_units[@]}" "${timer_units[@]}"; do
+	systemctl enable "$(basename "$unit")"
+done
+[[ ! -e /etc/nginx/sites-enabled/${instance_name} ]] && ln -s /etc/nginx/sites-{available,enabled}/${instance_name}
+cd /usr/local/share/django/${app_name} && sudo python3 -m venv venv
