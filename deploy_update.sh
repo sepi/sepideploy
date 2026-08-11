@@ -2,8 +2,9 @@
 
 app_name=$1
 instance_name=$2
-pip_args=$3
-share_root=$4
+share_root=$3
+shift 3
+pip_args="$@"
 
 tmp_dir=/tmp/${app_name}_${instance_name}
 

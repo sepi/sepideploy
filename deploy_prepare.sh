@@ -65,6 +65,15 @@ systemctl daemon-reload
 # a half-set-up app. Starting is a separate, deliberate step (`make restart`
 # for the main service).
 for unit in "${service_units[@]}" "${timer_units[@]}"; do
-	systemctl enable "$(basename "$unit")"
+	unit_name="$(basename "$unit")"
+	# Units without an [Install] section aren't meant to be enabled (e.g. a
+	# oneshot .service that's only ever triggered by its companion .timer) -
+	# skip them instead of letting systemctl fail noisily.
+	grep -q '^\[Install\]' "$unit" || continue
+	# Bare template units (name@.service / name@.timer) must be enabled with
+	# an instance, or systemd rejects the WantedBy= target as belonging to
+	# "a non-template unit".
+	[[ "$unit_name" == *@.* ]] && unit_name="${unit_name/@./@${instance_name}.}"
+	systemctl enable "$unit_name"
 done
 cd ${share_root}/${app_name} && sudo python3 -m venv venv

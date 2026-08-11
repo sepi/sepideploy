@@ -81,7 +81,7 @@ dist/prepared : dist/build
 .PHONY: update
 update: dist/prepared dist/build
 	rsync -r dist/packages $(install_host):$(tmp_dir)/
-	ssh $(install_host) "sudo bash -s $(app_name) $(instance_name) $(pip_args) $(share_root)" < sepideploy/deploy_update.sh
+	ssh $(install_host) "sudo bash -s $(app_name) $(instance_name) $(share_root) $(pip_args)" < sepideploy/deploy_update.sh
 	$(MAKE) restart
 
 # Restart the application service
