@@ -74,14 +74,14 @@ dist/prepared : dist/build
 		scp nginx.conf $(install_host):$(tmp_dir)/
 	fi
 	scp $(app_name)*@.* $(install_host):$(tmp_dir)/
-	ssh $(install_host) "sudo bash -s $(app_name) $(instance_name) $(nginx_server_name) $(CLOBBER_NGINX_CONF) $(CLOBBER_SYSTEMD_CONF) $(share_root) $(etc_root) $(var_root) $(var_dirs)" < sepideploy/deploy_prepare.sh
+	ssh $(install_host) "sudo bash -s '$(app_name)' '$(instance_name)' '$(nginx_server_name)' '$(CLOBBER_NGINX_CONF)' '$(CLOBBER_SYSTEMD_CONF)' '$(share_root)' '$(etc_root)' '$(var_root)' $(var_dirs)" < sepideploy/deploy_prepare.sh
 	date > dist/prepared
 
 # Install the package and transitive dependencies on the target machine, then restart
 .PHONY: update
 update: dist/prepared dist/build
 	rsync -r dist/packages $(install_host):$(tmp_dir)/
-	ssh $(install_host) "sudo bash -s $(app_name) $(instance_name) $(share_root) $(pip_args)" < sepideploy/deploy_update.sh
+	ssh $(install_host) "sudo bash -s '$(app_name)' '$(instance_name)' '$(share_root)' $(pip_args)" < sepideploy/deploy_update.sh
 	$(MAKE) restart
 
 # Restart the application service
