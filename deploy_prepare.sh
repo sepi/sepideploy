@@ -9,7 +9,8 @@ clobber_systemd=$5
 share_root=$6
 etc_root=$7
 var_root=$8
-shift 8
+https_proxy=$9
+shift 9
 var_dirs=("$@")
 
 # -n (no-clobber) unless the caller explicitly asked to overwrite. Kept
@@ -44,6 +45,13 @@ echo "prepare instance $instance_name"
 mkdir -p ${etc_root}/${instance_name}
 chgrp -R www-data ${etc_root}/${instance_name}
 chmod -R g+r,o-rwx ${etc_root}/${instance_name}
+# Available to `update`'s pip install (via deploy_update.sh) and, if a unit
+# opts in with EnvironmentFile=-<etc_root>/%i/environment, to the app itself.
+if [[ -n "$https_proxy" ]]; then
+	printf 'https_proxy=%s\nHTTPS_PROXY=%s\n' "$https_proxy" "$https_proxy" > ${etc_root}/${instance_name}/environment
+	chgrp www-data ${etc_root}/${instance_name}/environment
+	chmod 640 ${etc_root}/${instance_name}/environment
+fi
 mkdir -p ${var_root}/${instance_name}
 for d in "${var_dirs[@]}"; do
 	mkdir -p ${var_root}/${instance_name}/${d}

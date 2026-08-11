@@ -114,6 +114,25 @@ var_dirs=                          # no db/media to back up — leave empty
   `<app_name>-manage` console script under `share_root`); it's just an
   unused target for non-Django apps.
 
+## Proxy support
+
+If the server needs an HTTP(S) proxy to reach PyPI (or anything else),
+set `https_proxy` in the consuming Makefile:
+
+```make
+https_proxy=http://proxy.example.com:8080
+```
+
+- `update` exports it before `pip install`, so package installs go through
+  the proxy.
+- `prepare` writes it to `<etc_root>/<instance_name>/environment` (as both
+  `https_proxy` and `HTTPS_PROXY`) if set. Nothing consumes this file
+  automatically — add `EnvironmentFile=-<etc_root>/%i/environment` to a
+  unit that needs the proxy at runtime too (the leading `-` makes it
+  optional, so units that don't need it are unaffected). `<etc_root>` isn't
+  templated into the unit file automatically — hardcode it to match
+  whatever `etc_root` is set to in the Makefile.
+
 ## Make targets
 
 - `build` — builds the wheel and downloads its transitive dependencies into

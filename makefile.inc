@@ -9,6 +9,10 @@
 # etc_root:   where per-instance config lives (default /usr/local/etc/django)
 # var_root:   where per-instance state lives (default /var/local/django)
 # var_dirs:   subdirectories of var_root/instance_name to create and to back up/restore (default: db media)
+# https_proxy: if set, exported for `pip install` during `update`, and written
+#              to etc_root/instance_name/environment on the server so the app's
+#              own systemd unit(s) can pick it up too via
+#              EnvironmentFile=-<etc_root>/%i/environment (opt-in per unit).
 #
 ## Optional web layer (nginx + Django collectstatic)
 # Auto-detected, not flag-gated: a root nginx.conf triggers nginx site setup in
@@ -19,6 +23,7 @@ share_root ?= /usr/local/share/django
 etc_root ?= /usr/local/etc/django
 var_root ?= /var/local/django
 var_dirs ?= db media
+https_proxy ?=
 
 # Where `update-sepideploy` pulls from. Override in the including Makefile
 # once sepideploy has a shared remote; defaults to the local checkout used
@@ -74,14 +79,14 @@ dist/prepared : dist/build
 		scp nginx.conf $(install_host):$(tmp_dir)/
 	fi
 	scp $(app_name)*@.* $(install_host):$(tmp_dir)/
-	ssh $(install_host) "sudo bash -s '$(app_name)' '$(instance_name)' '$(nginx_server_name)' '$(CLOBBER_NGINX_CONF)' '$(CLOBBER_SYSTEMD_CONF)' '$(share_root)' '$(etc_root)' '$(var_root)' $(var_dirs)" < sepideploy/deploy_prepare.sh
+	ssh $(install_host) "sudo bash -s '$(app_name)' '$(instance_name)' '$(nginx_server_name)' '$(CLOBBER_NGINX_CONF)' '$(CLOBBER_SYSTEMD_CONF)' '$(share_root)' '$(etc_root)' '$(var_root)' '$(https_proxy)' $(var_dirs)" < sepideploy/deploy_prepare.sh
 	date > dist/prepared
 
 # Install the package and transitive dependencies on the target machine, then restart
 .PHONY: update
 update: dist/prepared dist/build
 	rsync -r dist/packages $(install_host):$(tmp_dir)/
-	ssh $(install_host) "sudo bash -s '$(app_name)' '$(instance_name)' '$(share_root)' $(pip_args)" < sepideploy/deploy_update.sh
+	ssh $(install_host) "sudo bash -s '$(app_name)' '$(instance_name)' '$(share_root)' '$(https_proxy)' $(pip_args)" < sepideploy/deploy_update.sh
 	$(MAKE) restart
 
 # Restart the application service
