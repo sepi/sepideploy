@@ -66,10 +66,13 @@ systemctl daemon-reload
 # for the main service).
 for unit in "${service_units[@]}" "${timer_units[@]}"; do
 	unit_name="$(basename "$unit")"
+	# $unit is the tmp_dir path the array was populated with before the mv
+	# above relocated the file - check the [Install] section at its actual
+	# on-disk location now, not the since-vacated tmp_dir path.
 	# Units without an [Install] section aren't meant to be enabled (e.g. a
 	# oneshot .service that's only ever triggered by its companion .timer) -
 	# skip them instead of letting systemctl fail noisily.
-	grep -q '^\[Install\]' "$unit" || continue
+	grep -q '^\[Install\]' "/etc/systemd/system/$unit_name" || continue
 	# Bare template units (name@.service / name@.timer) must be enabled with
 	# an instance, or systemd rejects the WantedBy= target as belonging to
 	# "a non-template unit".
