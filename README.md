@@ -52,8 +52,10 @@ instance_name=my_app.example.com
 nginx_server_name=example.com # used as nginx's server_name, if you have an nginx.conf
 
 # Use to install from the wheels transferred to the server instead of
-# downloading them again. Can cause problems if server/local Python
-# versions differ.
+# downloading them again. Requires transitive_dependencies to have
+# fetched wheels actually compatible with the server - see
+# pip_download_args below if the server's Python version differs from
+# the one used locally to build.
 # pip_args=--no-index
 pip_args=
 

@@ -13,6 +13,15 @@
 #              to etc_root/instance_name/environment on the server so the app's
 #              own systemd unit(s) can pick it up too via
 #              EnvironmentFile=-<etc_root>/%i/environment (opt-in per unit).
+# pip_args:          extra flags for `pip install` on the server during `update`
+#                    (e.g. --no-index, to only ever use the wheels already
+#                    shipped via transitive_dependencies/rsync).
+# pip_download_args: extra flags for `pip download` during `transitive_dependencies`.
+#                    Needed when the server's Python differs from the one used
+#                    locally to build, e.g. to fetch cp312 wheels without a
+#                    local 3.12 interpreter:
+#                      pip_download_args=--python-version 3.12 --implementation cp \
+#                        --abi cp312 --platform manylinux2014_x86_64 --only-binary=:all:
 #
 ## Optional web layer (nginx + Django collectstatic)
 # Auto-detected, not flag-gated: a root nginx.conf triggers nginx site setup in
@@ -24,6 +33,7 @@ etc_root ?= /usr/local/etc/django
 var_root ?= /var/local/django
 var_dirs ?= db media
 https_proxy ?=
+pip_download_args ?=
 
 # Where `update-sepideploy` pulls from. Override in the including Makefile
 # once sepideploy has a shared remote; defaults to the local checkout used
@@ -52,7 +62,7 @@ dist/transitive_dependencies: requirements.txt
 	rm -r dist/packages
 	mkdir -p dist/packages
 	. venv/bin/activate
-	python3 -m pip download -r requirements.txt -d dist/packages
+	python3 -m pip download $(pip_download_args) -r requirements.txt -d dist/packages
 	touch dist/transitive_dependencies
 
 # Create the .whl package (and dist/build file used for make to know when to rebuild)
