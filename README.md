@@ -119,18 +119,22 @@ var_dirs=                          # no db/media to back up — leave empty
 ## Proxy support
 
 If the server needs an HTTP(S) proxy to reach PyPI (or anything else),
-set `https_proxy` in the consuming Makefile:
+set `https_proxy` in the consuming Makefile. If some hosts must instead
+bypass the proxy (e.g. an internal/direct-access API alongside a
+proxy-only one), list them in `no_proxy` (comma-separated) — no code
+changes needed, `pip` and any `requests`-based app already honor both
+vars automatically:
 
 ```make
 https_proxy=http://proxy.example.com:8080
+no_proxy=internal-api.example.com
 ```
 
-- `update` exports it before `pip install`, so package installs go through
-  the proxy.
-- `prepare` writes it to `<etc_root>/<instance_name>/environment` (as both
-  `https_proxy` and `HTTPS_PROXY`) if set. Nothing consumes this file
-  automatically — add `EnvironmentFile=-<etc_root>/%i/environment` to a
-  unit that needs the proxy at runtime too (the leading `-` makes it
+- `update` exports both before `pip install`.
+- `prepare` writes whichever are set to `<etc_root>/<instance_name>/environment`
+  (as `https_proxy`/`HTTPS_PROXY` and `no_proxy`/`NO_PROXY`). Nothing consumes
+  this file automatically — add `EnvironmentFile=-<etc_root>/%i/environment`
+  to a unit that needs them at runtime too (the leading `-` makes it
   optional, so units that don't need it are unaffected). `<etc_root>` isn't
   templated into the unit file automatically — hardcode it to match
   whatever `etc_root` is set to in the Makefile.

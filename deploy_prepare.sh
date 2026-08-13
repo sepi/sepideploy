@@ -10,7 +10,8 @@ share_root=$6
 etc_root=$7
 var_root=$8
 https_proxy=$9
-shift 9
+no_proxy=${10}
+shift 10
 var_dirs=("$@")
 
 # -n (no-clobber) unless the caller explicitly asked to overwrite. Kept
@@ -47,10 +48,13 @@ chgrp -R www-data ${etc_root}/${instance_name}
 chmod -R g+r,o-rwx ${etc_root}/${instance_name}
 # Available to `update`'s pip install (via deploy_update.sh) and, if a unit
 # opts in with EnvironmentFile=-<etc_root>/%i/environment, to the app itself.
-if [[ -n "$https_proxy" ]]; then
-	printf 'https_proxy=%s\nHTTPS_PROXY=%s\n' "$https_proxy" "$https_proxy" > ${etc_root}/${instance_name}/environment
-	chgrp www-data ${etc_root}/${instance_name}/environment
-	chmod 640 ${etc_root}/${instance_name}/environment
+if [[ -n "$https_proxy" || -n "$no_proxy" ]]; then
+	env_file=${etc_root}/${instance_name}/environment
+	: > "$env_file"
+	[[ -n "$https_proxy" ]] && printf 'https_proxy=%s\nHTTPS_PROXY=%s\n' "$https_proxy" "$https_proxy" >> "$env_file"
+	[[ -n "$no_proxy" ]] && printf 'no_proxy=%s\nNO_PROXY=%s\n' "$no_proxy" "$no_proxy" >> "$env_file"
+	chgrp www-data "$env_file"
+	chmod 640 "$env_file"
 fi
 mkdir -p ${var_root}/${instance_name}
 for d in "${var_dirs[@]}"; do
