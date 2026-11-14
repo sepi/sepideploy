@@ -130,6 +130,7 @@ def script(header: Sequence[str], actions: Sequence, config) -> str:
             trap_set = bool(undo_stack)
         lines.append("")
         lines.append(comment(action.summary()))
+        lines.append(f"echo {shlex.quote('• ' + action.summary())}")
         lines += action.render(config)
         undo = action.undo(config)
         if undo:
@@ -138,7 +139,7 @@ def script(header: Sequence[str], actions: Sequence, config) -> str:
             trap_set = True
     if trap_set:
         lines += ["", "trap - EXIT"]
-    lines += ["", "echo 'sepideploy: done'"]
+    lines += ["", "echo '✔ sepideploy: done'"]
     return "\n".join(lines) + "\n"
 
 

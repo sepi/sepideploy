@@ -20,6 +20,10 @@ class Action:
     def summary(self) -> str:  # pragma: no cover - overridden
         raise NotImplementedError
 
+    def details(self) -> list[str]:
+        """Lines shown beneath the summary in the plan (4.7)."""
+        return []
+
     def render(self, c: Config) -> list[str]:  # pragma: no cover - overridden
         raise NotImplementedError
 
@@ -38,6 +42,15 @@ class Action:
     def closes(self) -> object | None:
         """The undo key whose effect this action ends as planned."""
         return None
+
+
+def count_units(units) -> str:
+    """`1 service, 2 timers`: what stop and start touch, in short (the names are in the details)."""
+    services = sum(1 for u in units if u.endswith(".service"))
+    timers = sum(1 for u in units if u.endswith(".timer"))
+    parts = [f"{services} service{'' if services == 1 else 's'}"] if services else []
+    parts += [f"{timers} timer{'' if timers == 1 else 's'}"] if timers else []
+    return ", ".join(parts) or "nothing"
 
 
 def units_by_kind(c: Config, instance: str, units):
@@ -146,6 +159,9 @@ class Delete(Action):
     def summary(self):
         return f"delete {self.what}"
 
+    def details(self):
+        return list(self.paths)
+
     def render(self, c):
         return [sh(["rm", "-rf", *self.paths])]
 
@@ -237,7 +253,10 @@ class StopInstance(Action):
     units: tuple[str, ...]
 
     def summary(self):
-        return f"stop instance: {', '.join(self.units)}"
+        return f"stop instance: {count_units(self.units)}"
+
+    def details(self):
+        return [", ".join(self.units)]
 
     def render(self, c):
         main, timers, services = units_by_kind(c, self.instance, self.units)
@@ -268,7 +287,10 @@ class StartInstance(Action):
     units: tuple[str, ...]          # main service and enabled timers
 
     def summary(self):
-        return f"start instance: {', '.join(self.units) or 'nothing'}"
+        return f"start instance: {count_units(self.units)}"
+
+    def details(self):
+        return [", ".join(self.units)] if self.units else []
 
     def render(self, c):
         main, timers, _ = units_by_kind(c, self.instance, self.units)
@@ -306,7 +328,10 @@ class TakeSnapshot(Action):
 
     def summary(self):
         n = len(self.databases)
-        return f"take snapshot {self.id} ({n} database{'' if n == 1 else 's'}, ≈{human(self.estimated_size)})"
+        return f"take snapshot ({n} database{'' if n == 1 else 's'}, ≈{human(self.estimated_size)})"
+
+    def details(self):
+        return [self.id]
 
     def render(self, c):
         snap = f"{c.snapshots_dir(self.instance)}/{self.id}"
@@ -426,8 +451,11 @@ class MigrateDatabase(Action):
     runs_app_code = True
 
     def summary(self):
-        pending = f"{len(self.pending)} pending: {', '.join(self.pending)}" if self.pending else "nothing pending"
+        pending = f"{len(self.pending)} pending" if self.pending else "nothing pending"
         return f"migrate database with {self.release} ({pending})"
+
+    def details(self):
+        return [", ".join(self.pending)] if self.pending else []
 
     def render(self, c):
         otherwise = [line for a in self.on_failure for line in a.render(c)]
@@ -479,7 +507,11 @@ class UpdateUnits(Action):
     enable: tuple[str, ...]
 
     def summary(self):
-        return f"update systemd units ({len(self.templates)}); enable {', '.join(self.enable) or 'none'}"
+        return f"update systemd units ({len(self.templates)}); enable {count_units(self.enable)}"
+
+    def details(self):
+        enabled = f"enabled: {', '.join(self.enable)}" if self.enable else "none enabled"
+        return [", ".join(self.new()), enabled] if self.templates else []
 
     def new(self) -> tuple[str, ...]:
         return tuple(instance_unit(t, self.instance) for t in self.templates)
@@ -526,15 +558,25 @@ def human(n: int) -> str:
     return str(n)
 
 
+@dataclass(frozen=True)
+class Note:
+    """What the plan says besides its actions (4.7).
+
+    kind: `downtime` (shown after the window in PLAN), `nothing` (why the plan
+    is empty), `note`, `warning` or `hint` (shown in ATTENTION).
+    """
+    kind: str
+    text: str
+    detail: str = ""                # e.g. a command to copy
+
+
 @dataclass
 class Plan:
     actions: list[Action] = field(default_factory=list)
     uploads: list[tuple[str, str]] = field(default_factory=list)   # (local path, target path)
-    notes: list[str] = field(default_factory=list)
+    notes: list[Note] = field(default_factory=list)
+    release: str | None = None      # install: the release id it was planned for
 
     @property
     def destructive(self) -> list[Action]:
         return [a for a in self.actions if a.destructive]
-
-    def summary(self) -> list[str]:
-        return [a.summary() for a in self.actions] + self.notes

@@ -557,8 +557,8 @@ for stage in command.stages(config, args):
    version. It runs only if the release is not installed yet.
 3. **Plan:** sepideploy computes, locally and only from the configuration, the
    probe output and the build, a plan (see 4.4).
-4. **Confirm:** if the plan contains destructive actions (see 4.4),
-   sepideploy shows the plan's summary and asks for confirmation.
+4. **Confirm:** sepideploy prints the stage's report (see 4.7); if the plan
+   contains destructive actions (see 4.4), it then asks for confirmation.
 5. **Upload:** the transport copies the plan's uploads to the target.
 6. **Run:** the plan is rendered to a script, which is saved to
    `dist/scripts/`, copied to `<log_root>/<app_name>/` and run there:
@@ -623,20 +623,21 @@ commands and the disk space it needs on the target):
 | `Delete(paths, what)`                                             | delete release R (unused), delete snapshot …, delete upload leftovers in incoming/ (n) | yes, except leftovers |                                                         |
 | `SaveDatabaseInventory(instance, databases)`                      | save database inventory (used by snapshots): alias → name                              | no                    |                                                         |
 | `NginxConfig(instance, release, …, test_only)`                    | test nginx config of R; update nginx config of R, reload nginx                         | no                    | restores the previous config itself if `nginx -t` fails |
-| `StopInstance(instance, units)`                                   | stop instance: units                                                                   | no                    | `StartInstance(instance, units)`                        |
-| `StartInstance(instance, units)`                                  | start instance: units                                                                  | no                    |                                                         |
+| `StopInstance(instance, units)`                                   | stop instance: n services, n timers; the units beneath                                 | no                    | `StartInstance(instance, units)`                        |
+| `StartInstance(instance, units)`                                  | start instance: n services, n timers; the units beneath                                | no                    |                                                         |
 | `RestartInstance(instance)`                                       | restart instance                                                                       | no                    |                                                         |
-| `TakeSnapshot(instance, id, databases, link_dest, release)`       | take snapshot S (n databases, ≈size)                                                   | no                    |                                                         |
+| `TakeSnapshot(instance, id, databases, link_dest, release)`       | take snapshot (n databases, ≈size); its id beneath                                     | no                    |                                                         |
 | `RestoreSnapshot(instance, snapshot, databases)`                  | restore snapshot Y/S                                                                   | yes                   | none; the `pre-restore` snapshot is kept                |
 | `UnpackSnapshot(instance, id)`                                    | unpack uploaded snapshot S                                                             | no                    |                                                         |
-| `MigrateDatabase(instance, release, pending, on_failure)`         | migrate database with R (n pending: …)                                                 | no                    |                                                         |
+| `MigrateDatabase(instance, release, pending, on_failure)`         | migrate database with R (n pending), the migrations beneath                           | no                    |                                                         |
 | `AdaptRestoredData(instance, release, source)`                    | adapt restored data to this instance (`post_restore --source Y`)                       | no                    |                                                         |
 | `SwitchRelease(instance, from_, to, timestamp)`                   | switch release A → R; switch to release R (first activation)                           | no                    |                                                         |
-| `UpdateUnits(instance, release, old, templates, disable, enable)` | update systemd units (n); enable units                                                 | no                    |                                                         |
+| `UpdateUnits(instance, release, old, templates, disable, enable)` | update systemd units (n); enable n services, n timers; the units beneath               | no                    |                                                         |
 
 The "Shown as" texts are the action's summary: written by hand per action
 type, one line in the plan's summary and in the script, where it heads the
-action's commands. They name the action in plain words and add what matters
+action's commands. An action may add details, lines shown beneath its
+summary (such as the pending migrations or the paths deleted). They name the action in plain words and add what matters
 before confirming, such as sizes and pending migrations. The database
 inventory is the instance's `databases` file (2.7): the list of its
 databases that snapshots and restores work on.
@@ -713,6 +714,74 @@ script runs, by the commands themselves (`nginx -t`, `pip check`,
 With `--dry-run`, a stage whose probe needs the result of an earlier stage
 (e.g. `activate` in `update` before the release is installed) is printed as
 "planned after stage <n>". `manage -- <args>` is printed instead of run.
+
+### 4.7 Output
+
+A stage prints one document, in a fixed order, and asks for confirmation
+only at its end, once everything that will run has been shown. Nothing but
+the report module prints during a stage.
+
+**Order.** Sections that have nothing to say are left out.
+
+1. **Title:** `◆ sepideploy v<version>`, then on a second line the mode
+   and what runs where, e.g.
+   `DRY RUN  activate staging.example.org → v2-py311 on server.example.org`.
+   In `update`, each stage is a chapter: `update … (1/3 install)`,
+   `(2/3 activate)`, `(3/3 cleanup)`.
+2. **PROBE SCRIPT** (only with `--script`): the read-only probe, printed
+   before it runs, so it is shown even when the target cannot be reached.
+3. **FOUND:** the facts the plan rests on, one line per area (release, units,
+   databases, snapshots, disk, nginx, django, …), and beneath them where and
+   how long the probe ran. A fact that is not as it should be (a missing
+   database owner, a failed `manage check`, a server block that does not
+   include the snippet) is marked `!`.
+4. **BUILD** (only `install`): the local commands of the build, with their
+   output.
+5. **PLAN:** one line per action, its details beneath it, the downtime window
+   (`┌ │ └`, from stopping to starting the instance) and how long it lasts,
+   then the uploads. A plan without actions says why there is nothing to do.
+6. **ATTENTION:** warnings (`▲ warning:`, something may be wrong), hints
+   (`→ hint:`, something you may want to do, such as enabling a timer) and
+   notes (`• note:`, a consequence worth knowing, such as "only the code
+   goes back").
+7. **SCRIPT** (only with `--script`): the script that the plan renders to,
+   framed by rules like the probe, unindented so it can be copied.
+8. **CONFIRM** (only for plans with destructive actions): it names what the
+   confirmation covers (the destructive actions and, with `--script`, the
+   script shown above) and asks for the instance's name. A dry run says that
+   a real run will ask; `--yes` and `protected_instances` say what they did.
+9. **RUN** (only a real run): the uploads, then the script's output, each line
+   behind a gutter `│ `. The script echoes each action's summary before its
+   commands, so the output reads like the plan.
+10. **RESULT:** `✔ DONE`, `✘ FAILED` (with the script's exit code and where it
+   is stored; the undo steps have run), `✘ REFUSED` (a refusal while
+   planning, with its reason; nothing ran) or, for a dry run, that nothing was
+   uploaded or run.
+
+**Typography.** Each means has one job:
+
+| Means                        | Job                                                         |
+|------------------------------|-------------------------------------------------------------|
+| bold lines, `═` rule         | the title                                                   |
+| UPPERCASE bold, `─` rule     | a section heading                                           |
+| indentation 2 / 6            | a section's lines / their details (dimmed)                  |
+| `•`                          | an action                                                   |
+| `!` (red)                    | a destructive action, or a fact that is not as it should be |
+| `┌ │ └` (yellow)             | the downtime window                                         |
+| `[runs app code]` (cyan)     | the action runs the app's own code                          |
+| `▲ warning:` (yellow)        | something may be wrong                                      |
+| `→ hint:` (cyan)             | something you may want to do                                |
+| `│ ` (dim)                   | output of the script on the target                          |
+| `✔` / `✘` (green / red)      | the result                                                  |
+| `DRY RUN` (yellow), `LIVE` (red) | the run's mode, first on the title's second line        |
+
+**Color.** sepideploy colors its output only when stdout is a terminal and
+`NO_COLOR` is not set; `--color=always|never` overrides this. Color never
+carries meaning alone: every color goes with a symbol or with uppercase, so
+the plain text says the same.
+
+**Record.** The stored script's header comments are the same document,
+from the title to ATTENTION, rendered without color.
 
 ## 5 Reference
 
@@ -895,8 +964,8 @@ a development dependency of the app (7.1).
 
 ### 7.2 Modules
 
-The package consists of the modules `config`, `actions`, `render` (scripts
-and summaries), `probe`, `operations` and `cli`. Each operation is one pure
+The package consists of the modules `config`, `actions`, `render`
+(scripts), `probe`, `operations`, `report` (the output, 4.7) and `cli`. Each operation is one pure
 function (see 4.4), and all paths derive from the six roots.
 
 ### 7.3 Tests

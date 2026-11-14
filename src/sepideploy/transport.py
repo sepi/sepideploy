@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 import subprocess
 from pathlib import Path
+from typing import Callable
 
 from .local import LocalCommand, LocalError
 
@@ -42,16 +43,20 @@ class Transport:
         return LocalCommand(("rsync", "-r", "-t", "--delete", f"--rsync-path={rsync_path}", source,
                              target if self.local else f"{self.host}:{target}"))
 
-    def upload(self, src: str, dst: str) -> None:
-        try:
-            self.upload_command(src, dst).run()
-        except LocalError as e:
-            raise TransportError(str(e)) from None
-
-    def run(self, script: str, path: str) -> int:
+    def run(self, script: str, path: str, output: Callable[[str], None] | None = None) -> int:
+        """Store the script at `path` on the target and run it; each line of its
+        output (stdout and stderr) goes to `output`, if given."""
         remote = (f"sudo install -D -m 0644 /dev/stdin {shlex.quote(path)} && "
                   f"bash {shlex.quote(path)}")
-        return subprocess.run(self._wrap(remote), input=script, text=True).returncode
+        if output is None:
+            return subprocess.run(self._wrap(remote), input=script, text=True).returncode
+        with subprocess.Popen(self._wrap(remote), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, bufsize=1) as p:
+            p.stdin.write(script)
+            p.stdin.close()
+            for line in p.stdout:
+                output(line.rstrip("\n"))
+        return p.returncode
 
     def interactive(self, cmd: str, tty: bool) -> int:
         return subprocess.run(self._wrap(cmd, tty=tty)).returncode

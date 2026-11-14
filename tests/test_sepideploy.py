@@ -273,7 +273,8 @@ class ActivateTest(unittest.TestCase):
         self.assertEqual(units.enable, (MAIN,))                     # timers stay off
         self.assertIsNone(of(plan, A.SwitchRelease)[0].from_)
         self.assertTrue(write.create_server_block)
-        self.assertTrue(any("timers not enabled: send_mail, sync" in n and MAIL_TIMER in n for n in plan.notes))
+        self.assertTrue(any(n.kind == "hint" and "stay off: send_mail, sync" in n.text and MAIL_TIMER in n.detail
+                            for n in plan.notes))
         self.assertEqual(of(plan, A.StartInstance)[0].units, (MAIN,))
         self.assertEqual(of(plan, A.MigrateDatabase)[0].pending, ("alerts.0012_x",))
         self.assertEqual(O.invariant_violations(C, plan), [])
@@ -297,7 +298,7 @@ class ActivateTest(unittest.TestCase):
         self.assertEqual(snap.link_dest, "20261101T000000Z-pre-v1-py311")
         self.assertEqual(of(plan, A.SwitchRelease)[0].from_, "v1-py311")
         self.assertFalse(of(plan, A.NginxConfig)[-1].create_server_block)
-        self.assertTrue(any(n.startswith("the site is down") for n in plan.notes))
+        self.assertEqual([n.kind for n in plan.notes][:1], ["downtime"])
         self.assertEqual(O.invariant_violations(C, plan), [])
 
     def test_masked_unit_is_not_touched(self):
@@ -550,7 +551,8 @@ class StageTimestampTest(unittest.TestCase):
 
         ctx = cli.Context(C, FakeTransport(), dry_run=True, yes=True)
         stage = cli.Stage("activate", X, QUERIES, plan)
-        result = cli.run_stage(ctx, stage)          # dry run: nothing is uploaded or run
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = cli.run_stage(ctx, stage)      # dry run: nothing is uploaded or run
         ts = seen["plan"]
         self.assertTrue(cli.script_name(stage, ts).startswith(ts))
         self.assertEqual(of(result, A.TakeSnapshot)[0].id, f"{ts}-pre-v2-py311")
@@ -570,11 +572,13 @@ class FactsTest(unittest.TestCase):
                    units_file=[MAIN, MAIL_TIMER], databases=[PG_DB], server_block=True, include=True,
                    unit_states={MAIN: ("enabled", "active"), MAIL_TIMER: ("disabled", "inactive")})
         from sepideploy.cli import ACTIVATE_FACTS
-        f = dict(facts(C, st, ACTIVATE_FACTS, X, "v2-py311"))
+        found = facts(C, st, ACTIVATE_FACTS, X, "v2-py311")
+        self.assertFalse(any(f.problem for f in found))
+        f = {f.label: f.text for f in found}
         self.assertIn("running v1-py311 since 1 Nov 2026 10:15 UTC", f["release"])
         self.assertEqual(f["units"], "site active · send_mail timer off (disabled)")
         self.assertIn("myapp_staging", f["databases"])
-        self.assertIn("owner myapp_staging exists", f["databases"])
+        self.assertIn("owner myapp_staging", f["databases"])
         self.assertEqual(f["django"], "check ok; 1 migration pending")
         self.assertIn("includes sepideploy's config", f["nginx"])
 
@@ -582,7 +586,9 @@ class FactsTest(unittest.TestCase):
         from sepideploy.report import facts
         st = state(databases=[PG_DB])
         st.roles.clear()
-        self.assertIn("could not be read", dict(facts(C, st, ("databases",), X))["databases"])
+        (f,) = facts(C, st, ("databases",), X)
+        self.assertIn("could not be read", f.text)
+        self.assertTrue(f.problem)
 
 
 class CommandLineTest(unittest.TestCase):
@@ -623,10 +629,11 @@ class CommandLineTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             cli.run_stage(ctx, cli.Stage("activate", X, QUERIES, lambda st, b, ts: O.activate(C, st, X, "v2-py311", ts=ts)))
         text = out.getvalue()
-        self.assertLess(text.index("probe script (read-only"), text.index("DRY RUN plan"))
-        self.assertIn("# sepideploy probe: read-only", text)
-        self.assertLess(text.index("DRY RUN plan"), text.index("\n  script\n"))
-        self.assertIn("set -euo pipefail", text)
+        order = ["◆ sepideploy v", "\nDRY RUN  activate staging.example.org on fake\n═", "\nPROBE SCRIPT — read-only, runs now", "# sepideploy probe: read-only",
+                 "\nFOUND ─", "probed fake: ", "\nPLAN ─", "\nATTENTION ─", "\nSCRIPT ", "set -euo pipefail", "\n✔ DRY RUN — nothing"]
+        positions = [text.index(t) for t in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn("\033[", text)                  # no color unless asked for
 
     def test_stage_without_queries_does_not_probe(self):
         from sepideploy import cli
@@ -649,7 +656,8 @@ class ConfirmTest(unittest.TestCase):
         import io
         from sepideploy import cli
         c = ctx_kw.pop("config", C)
-        ctx = cli.Context(c, None, ctx_kw.get("dry_run", False), ctx_kw.get("yes", False))
+        ctx = cli.Context(c, None, ctx_kw.get("dry_run", False), ctx_kw.get("yes", False),
+                          show_script=ctx_kw.get("show_script", False))
         asked = []
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -663,14 +671,18 @@ class ConfirmTest(unittest.TestCase):
     def test_right_name_runs(self):
         result, out, asked = self.run_confirm(answer=X)
         self.assertEqual(result, "ok")
-        self.assertIn("  confirm", out)
-        self.assertIn("1 destructive action (marked !)", out)
-        self.assertEqual(asked, [f"    {X}: "])
+        self.assertIn("\nCONFIRM ─", out)
+        self.assertIn("1 destructive action (! above).", out)
+        self.assertEqual(asked, [f"  {X}: "])
+
+    def test_names_the_scripts_it_covers(self):
+        _, out, _ = self.run_confirm(dry_run=True, show_script=True)
+        self.assertIn("1 destructive action (! above), and the script above; a real run asks", out)
 
     def test_wrong_name_aborts(self):
         result, out, _ = self.run_confirm(answer="staging")
         self.assertEqual(result, "aborted")
-        self.assertIn("aborted: nothing was changed", out)
+        self.assertIn("✘ ABORTED — nothing was changed", out)
 
     def test_protected_refuses_without_asking(self):
         result, out, asked = self.run_confirm(answer=X, config=config(protected_instances=(X,)))
@@ -696,29 +708,43 @@ class ConfirmTest(unittest.TestCase):
 
 class FormatPlanTest(unittest.TestCase):
     def test_downtime_window_marks_and_notes(self):
-        from sepideploy.report import format_plan
+        from sepideploy.report import PLAIN, format_attention, format_plan
         st = state(current="v1-py311", units_file=[MAIN], databases=[PG_DB], server_block=True,
-                   snippet=True, include=True, unit_states={MAIN: ("enabled", "active")})
-        lines = format_plan(O.activate(C, st, X, "v2-py311", ts=TS))
+                   snippet=True, include=False, unit_states={MAIN: ("enabled", "active")})
+        plan = O.activate(C, st, X, "v2-py311", ts=TS)
+        lines = format_plan(PLAIN, plan)
+        self.assertEqual(lines[:2], ["", "PLAN " + "─" * 73])
         stop = next(i for i, l in enumerate(lines) if "stop instance" in l)
         start = next(i for i, l in enumerate(lines) if "start instance" in l)
-        self.assertTrue(lines[stop].strip().startswith("┌") and lines[start].strip().startswith("└"))
-        self.assertTrue(all(l.strip().startswith("│") for l in lines[stop + 1:start]))
-        self.assertEqual(lines[0], "  plan")
-        self.assertTrue(lines[1].strip().startswith("•"))
+        self.assertTrue(lines[stop].startswith("  ┌ ") and lines[start].startswith("  └ "))
+        self.assertTrue(all(l.startswith("  │ ") for l in lines[stop + 1:start]))
+        self.assertTrue(lines[2].startswith("  • "))
         self.assertIn("[runs app code]", next(l for l in lines if "migrate database" in l))
-        self.assertIn("  notes", lines)
-        self.assertLess(start, lines.index("  notes"))
+        self.assertIn("alerts.0012_x", lines[lines.index(next(l for l in lines if "migrate database" in l)) + 1])
+        down = next(i for i, l in enumerate(lines) if "down for:" in l)
+        self.assertTrue(lines[down].startswith("    down for: snapshot"))
+        self.assertTrue(all(l.startswith("      ") for l in lines[start + 1:down]))   # start's details
+        attention = format_attention(PLAIN, plan.notes)
+        self.assertTrue(attention[2].startswith("  ▲ warning: "))
 
-    def test_dry_run_heading(self):
-        from sepideploy.report import format_plan
-        self.assertEqual(format_plan(A.Plan(), dry_run=True)[0], "  DRY RUN plan")
+    def test_nothing_to_do(self):
+        from sepideploy.report import PLAIN, format_plan
+        plan = O.activate(C, state(current="v2-py311"), X, "v2-py311", ts=TS)
+        self.assertEqual(format_plan(PLAIN, plan)[-1], f"  nothing to do: {X} already runs v2-py311")
 
     def test_destructive_mark(self):
-        from sepideploy.report import format_plan
-        lines = format_plan(A.Plan([A.Delete(("/usr/local/lib/django/myapp/releases/x",), "release x (unused)")]))
-        self.assertTrue(lines[1].strip().startswith("!"))
+        from sepideploy.report import PLAIN, format_plan
+        lines = format_plan(PLAIN, A.Plan([A.Delete(("/usr/local/lib/django/myapp/releases/x",), "release x (unused)")]))
+        self.assertTrue(lines[2].startswith("  ! delete release x"))
         self.assertIn("destroys data", lines[-1])
+
+    def test_color_only_when_asked(self):
+        from sepideploy.report import Style, format_plan, use_color
+        plan = A.Plan([A.Delete(("/usr/local/lib/django/myapp/releases/x",), "release x (unused)")])
+        colored = "\n".join(format_plan(Style(color=True), plan))
+        self.assertIn("\033[1;31m!\033[0m", colored)
+        self.assertEqual((use_color("always"), use_color("never")), (True, False))
+        self.assertFalse(use_color("auto", io.StringIO()))
 
 
 class RenderTest(unittest.TestCase):

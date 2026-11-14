@@ -76,7 +76,7 @@ def install(c: Config, st: P.State, build: Build | None, *, overwrite: bool,
             release_id: str, sha: str, dirty: bool, ts: str | None = None) -> A.Plan:
     existing = st.releases.get(release_id, "missing")
     if existing not in (None, "missing") and existing.get("sha") == sha and not dirty:
-        return A.Plan(notes=[f"{release_id} is already installed; nothing to do"])
+        return A.Plan(notes=[A.Note("nothing", f"{release_id} is already installed")], release=release_id)
     replacing = isinstance(existing, dict)
     if (replacing or dirty) and not overwrite:
         why = "is installed from another commit" if replacing else "would be built from a dirty tree"
@@ -105,7 +105,7 @@ def install(c: Config, st: P.State, build: Build | None, *, overwrite: bool,
     for s in stops:
         main, timers, _ = A.units_by_kind(c, s.instance, s.units)
         acts.append(A.StartInstance(s.instance, tuple(u for u in s.units if u == main or u in timers)))
-    return A.Plan(acts, uploads=[(str(build.dir), c.incoming_dir(release_id))])
+    return A.Plan(acts, uploads=[(str(build.dir), c.incoming_dir(release_id))], release=release_id)
 
 
 # ---------------------------------------------------------------- databases (2.7)
@@ -196,7 +196,7 @@ def start_action(c: Config, st: P.State, x: str, unit_names) -> A.StartInstance:
 
 
 def switch_actions(c: Config, st: P.State, x: str, to: str, ts: str,
-                   notes: list[str]) -> tuple[list[A.Action], tuple[str, ...]]:
+                   notes: list[A.Note]) -> tuple[list[A.Action], tuple[str, ...]]:
     """SwitchRelease, UpdateUnits and the nginx snippet (3.3 step 6). Returns (actions, new units)."""
     inst = st.instance(x)
     templates = tuple(sorted(st.release_units.get(to, [])))
@@ -220,11 +220,12 @@ def switch_actions(c: Config, st: P.State, x: str, to: str, ts: str,
         content = st.release_nginx[to].replace("@instance@", x)
         acts.append(A.NginxConfig(x, to, content, inst.snippet, not inst.server_block))
         if inst.server_block and not inst.include:
-            notes.append(f"warning: {c.site_available(x)} does not include {c.snippet(x)}")
+            notes.append(A.Note("warning", f"{c.site_available(x)} does not include {c.snippet(x)}; "
+                                           "the new config takes effect only once it does"))
     if new_timers:
         jobs = ", ".join(t.split("@", 1)[0].removeprefix(f"{c.app_name}-") for t in new_timers)
-        notes.append(f"timers not enabled: {jobs}; turn them on with "
-                     f"sudo systemctl enable --now {' '.join(new_timers)}")
+        notes.append(A.Note("hint", f"new timers stay off: {jobs}; turn them on with",
+                            f"sudo systemctl enable --now {' '.join(new_timers)}"))
     return acts, new
 
 
@@ -239,10 +240,10 @@ def activate(c: Config, st: P.State, x: str, release: str, ts: str | None = None
         raise Refused(f"release {release} is incomplete; install it again")
     inst = st.instance(x)
     if inst.current == release:
-        return A.Plan(notes=[f"{x} already runs {release}; nothing to do"])
+        return A.Plan(notes=[A.Note("nothing", f"{x} already runs {release}")])
     django = release in st.release_manage
     acts: list[A.Action] = []
-    notes: list[str] = []
+    notes: list[A.Note] = []
     dbs: tuple[dict, ...] = tuple(inst.databases or ())
     pending: tuple[str, ...] = ()
     if django:
@@ -272,15 +273,16 @@ def activate(c: Config, st: P.State, x: str, release: str, ts: str | None = None
     acts.append(start_action(c, st, x, new))
     if active:
         n = len(pending)
-        notes.insert(0, f"the site is down during the snapshot (≈{A.human(snap.estimated_size)}), "
-                        f"{n} migration{'' if n == 1 else 's'} and the start; nginx shows the maintenance page")
+        notes.insert(0, A.Note("downtime", f"down for: snapshot ≈{A.human(snap.estimated_size)}, "
+                                           f"{n} migration{'' if n == 1 else 's'}, start "
+                                           "(nginx shows the maintenance page)"))
     return A.Plan(acts, notes=notes)
 
 
 # ---------------------------------------------------------------- restore (3.5)
 
 def restore_actions(c: Config, st: P.State, x: str, source: str, sid: str,
-                    relink: bool, ts: str, notes: list[str]) -> list[A.Action]:
+                    relink: bool, ts: str, notes: list[A.Note]) -> list[A.Action]:
     snap = st.instance(source).snapshots.get(sid)
     if snap is None or snap.record is None:
         raise Refused(f"snapshot {sid} of {source} not found")
@@ -312,14 +314,14 @@ def restore_actions(c: Config, st: P.State, x: str, source: str, sid: str,
         acts += switch
     acts.append(start_action(c, st, x, units))
     origin = "" if source == x else f" of {source}"
-    notes.insert(0, f"the data is replaced by the snapshot{origin} from {A.when(sid)}; "
-                    "changes made since then are lost (a pre-restore snapshot is taken first)")
+    notes.insert(0, A.Note("warning", f"the data is replaced by the snapshot{origin} from {A.when(sid)}; "
+                                      "changes made since then are lost (a pre-restore snapshot is taken first)"))
     return acts
 
 
 def restore(c: Config, st: P.State, x: str, sid: str, *, source: str | None = None,
             relink: bool = False, ts: str | None = None) -> A.Plan:
-    notes: list[str] = []
+    notes: list[A.Note] = []
     acts = restore_actions(c, st, x, source or x, sid, relink, ts or timestamp(), notes)
     return A.Plan(acts, notes=notes)
 
@@ -338,7 +340,7 @@ def rollback(c: Config, st: P.State, x: str, *, to: str | None = None, with_rest
         raise Refused(f"{x} has no previous-release-{key}")
     if not st.releases.get(target):
         raise Refused(f"release {target} is not installed; rebuild it with install --ref")
-    notes: list[str] = []
+    notes: list[A.Note] = []
     if with_restore:
         sids = [s for s in inst.snapshots if s.startswith(f"{key}-")]
         if not sids:
@@ -351,8 +353,8 @@ def rollback(c: Config, st: P.State, x: str, *, to: str | None = None, with_rest
     switch, new = switch_actions(c, st, x, target, ts, notes)
     acts += switch
     acts.append(start_action(c, st, x, new))
-    notes.insert(0, "only the code goes back; the data keeps the newer database schema "
-                    "(use --restore to go back to the snapshot taken before the switch)")
+    notes.insert(0, A.Note("note", "only the code goes back; the data keeps the newer database schema "
+                                   "(use --restore to go back to the snapshot taken before the switch)"))
     return A.Plan(acts, notes=notes)
 
 
@@ -374,7 +376,7 @@ def cleanup(c: Config, st: P.State) -> A.Plan:
     if st.incoming:
         acts.append(A.Delete(tuple(st.incoming), f"upload leftovers in incoming/ ({len(st.incoming)})",
                                   is_destructive=False))
-    return A.Plan(acts, notes=[] if acts else ["nothing to clean up"])
+    return A.Plan(acts, notes=[] if acts else [A.Note("nothing", "no unused releases, old snapshots or leftovers")])
 
 
 # ---------------------------------------------------------------- invariants (4.5), for tests

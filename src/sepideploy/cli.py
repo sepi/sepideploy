@@ -21,7 +21,7 @@ from . import render
 from .build import Build, BuildError, ReleaseId, build, release_id
 from .config import Config, ConfigError, load
 from .local import LocalCommand, LocalError
-from .report import facts, format_plan, format_probe
+from .report import PLAIN, Report, Style, facts, record, screen_style
 from .transport import Transport, TransportError
 
 
@@ -32,6 +32,7 @@ class Context:
     dry_run: bool                   # probe and plan, run nothing
     yes: bool
     show_script: bool = False       # also print the probe and the script
+    style: Style = PLAIN            # the screen's style (4.7)
 
 
 @dataclass
@@ -41,10 +42,11 @@ class Stage:
     instance: str
     queries: list[P.Query]
     plan: Callable[[P.State, Build | None, str], A.Plan]      # (state, build, timestamp)
-    build: Callable[[P.State], Build | None] | None = None
+    build: Callable[[P.State, Report], Build | None] | None = None
     number: int | None = None
-    release: str | None = None      # the release the stage switches to, for the facts
-    facts: tuple[str, ...] = ()     # the areas of facts its plan rests on (shown under probe)
+    release: str | None = None      # the release the stage switches to, for the title and facts
+    facts: tuple[str, ...] = ()     # the areas of facts its plan rests on (FOUND)
+    chapter: str | None = None      # e.g. "1/3 install" in update (4.7)
 
 
 # The facts each kind of stage rests on (report.facts).
@@ -56,29 +58,38 @@ RESTORE_FACTS = ("release", "units", "databases", "snapshots", "disk")
 CLEANUP_FACTS = ("releases", "snapshots", "incoming")
 
 
-class Aborted(O.Refused):
-    """The run was stopped before anything ran; the reason is already in the output."""
+class Aborted(Exception):
+    """The stage stopped; the reason is already in the output (RESULT)."""
 
 
-def confirm(ctx: Context, x: str, plan: A.Plan, ask: Callable[[str], str] = input) -> None:
-    """The confirm section: only for plans with destructive actions (4.4)."""
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def confirm(ctx: Context, x: str, plan: A.Plan, ask: Callable[[str], str] = input,
+            report: Report | None = None) -> None:
+    """CONFIRM: last before running, only for plans with destructive actions (4.7)."""
     n = len(plan.destructive)
     if not n:
         return
-    what = f"{n} destructive action{'' if n == 1 else 's'} (marked !)"
-    print("\n  confirm")
+    r = report or Report(ctx.style)
+    what = plural(n, "destructive action") + " (! above)"
+    covers = what + (", and the script above" if ctx.show_script else "")
+    r.section("confirm", tone="red")
     if x in ctx.config.protected_instances:
-        print(f"    refused: {x} is in protected_instances, and the plan has {what}")
+        r.line(f"{x} is in protected_instances, and the plan has {what}")
+        r.result(False, "REFUSED", "protected instance; nothing was changed")
         raise Aborted("protected instance")
     if ctx.dry_run:
-        print(f"    {what}; a real run asks you to type the instance name")
+        r.line(f"{covers}; a real run asks you to type the instance name")
         return
     if ctx.yes:
-        print(f"    {what}; confirmed by --yes")
+        r.line(f"{covers}; confirmed by --yes")
         return
-    print(f"    {what}. Type the instance name to run the plan; anything else aborts.")
-    if ask(f"    {x}: ").strip() != x:
-        print("  aborted: nothing was changed")
+    r.line(f"{covers}.")
+    r.line("Type the instance name to run the plan; anything else aborts.")
+    if ask(r.prompt(x)).strip() != x:
+        r.result(False, "ABORTED", "nothing was changed")
         raise Aborted("not confirmed")
 
 
@@ -87,45 +98,58 @@ def probe(ctx: Context, queries: list[P.Query]) -> P.State:
     return P.parse(ctx.transport.probe(text), queries, ctx.config)
 
 
+def stage_title(ctx: Context, stage: Stage) -> str:
+    target = f" → {stage.release}" if stage.release else ""
+    chapter = f" ({stage.chapter})" if stage.chapter else ""
+    return f"{stage.command} {stage.instance}{target}{chapter} on {ctx.transport.host}"
+
+
 def run_stage(ctx: Context, stage: Stage) -> A.Plan:
-    """probe → [build] → plan → confirm → upload → run (4.2)."""
+    """probe → [build] → plan → report → confirm → upload → run (4.2, 4.7)."""
+    r = Report(ctx.style)
+    r.title(stage_title(ctx, stage), ctx.dry_run)
+    try:
+        return stage_document(ctx, stage, r)
+    except O.Refused as e:
+        r.result(False, "REFUSED", f"{e}; nothing was changed")
+        raise Aborted(str(e)) from None
+    except (TransportError, LocalError, BuildError) as e:
+        r.result(False, "FAILED", str(e))
+        raise Aborted(str(e)) from None
+
+
+def stage_document(ctx: Context, stage: Stage, r: Report) -> A.Plan:
+    if ctx.show_script and stage.queries:     # before it runs: shown even if the target is unreachable
+        r.script("probe script", "— read-only, runs now", render.probe(stage.queries, ctx.config))
     started = time.monotonic()
-    state = probe_stage(ctx, stage)
-    probed = (f"{ctx.transport.host}: {len(stage.queries)} queries, {time.monotonic() - started:.1f} s"
-              if stage.queries else "none needed")
-    built = stage.build(state) if stage.build else None
+    state = probe(ctx, stage.queries) if stage.queries else P.State()
+    n = len(stage.queries)
+    probed = (f"probed {ctx.transport.host}: {n} {'query' if n == 1 else 'queries'}, "
+              f"{time.monotonic() - started:.1f} s" if n else "nothing probed (this stage needs no probe)")
+    found = facts(ctx.config, state, stage.facts, stage.instance, stage.release)
+    r.found(found, probed)
+    built = stage.build(state, r) if stage.build else None
     ts = O.timestamp()          # one timestamp per stage: script name, snapshot ids, links (4.2)
     plan = stage.plan(state, built, ts)
-    probe_lines = format_probe(probed, facts(ctx.config, state, stage.facts, stage.instance, stage.release))
-    print_summary(stage, plan, probe_lines, dry_run=ctx.dry_run)
+    r.plan(plan)
     if not plan.actions:
+        r.result(True, "NOTHING TO DO", "nothing was uploaded or run")
         return plan
-    confirm(ctx, stage.instance, plan)
-    uploads = [ctx.transport.upload_command(src, dst) for src, dst in plan.uploads]
-    print_uploads(uploads)
     name = script_name(stage, ts)
-    text = render.script(script_header(stage, name, plan, probe_lines), plan.actions, ctx.config)
+    header = record(f"sepideploy {stage.command} --instance {stage.instance}", name,
+                    stage_title(ctx, stage), found, probed, plan)
+    text = render.script(header, plan.actions, ctx.config)
     if ctx.show_script:
-        print_script(text)
+        r.script("script", f"{name}.sh — " + ("not run (dry run)" if ctx.dry_run else "runs next"), text)
+    confirm(ctx, stage.instance, plan, report=r)
     if ctx.dry_run:
+        r.result(True, "DRY RUN", "nothing was uploaded or run", tone="yellow")
         return plan
-    execute(ctx, name, text, uploads)
+    execute(ctx, name, text, [ctx.transport.upload_command(src, dst) for src, dst in plan.uploads], r)
     return plan
 
 
 # ---------------------------------------------------------------- the steps of a stage
-
-def probe_stage(ctx: Context, stage: Stage) -> P.State:
-    """Run the stage's probe; a stage without queries needs no connection."""
-    if not stage.queries:
-        if ctx.show_script:
-            print("\n  probe script: none (this stage needs no probe)")
-        return P.State()
-    if ctx.show_script:
-        print("\n  probe script (read-only, runs before planning)\n")
-        print(render.probe(stage.queries, ctx.config))
-    return probe(ctx, stage.queries)
-
 
 def script_name(stage: Stage, ts: str) -> str:
     """`<timestamp>-<command>-<instance>[-<stage>]` (4.2)."""
@@ -133,60 +157,41 @@ def script_name(stage: Stage, ts: str) -> str:
     return f"{ts}-{stage.command}-{stage.instance}{number}"
 
 
-def script_header(stage: Stage, name: str, plan: A.Plan, found: list[str]) -> list[str]:
-    """The script's header comments: command, name, the facts it was planned from, the plan."""
-    return ([f"sepideploy {stage.command} --instance {stage.instance}", f"script {name}", ""]
-            + [line.rstrip() for line in found] + [""] + format_plan(plan))
-
-
-def execute(ctx: Context, name: str, text: str, uploads: list[LocalCommand]) -> None:
-    """Store the script locally, upload, then run the script on the target."""
+def execute(ctx: Context, name: str, text: str, uploads: list[LocalCommand], r: Report) -> None:
+    """RUN and RESULT: store the script locally, upload, then run the script on the target."""
     c = ctx.config
     local = Path(c.project_dir) / "dist" / "scripts" / f"{name}.sh"
     local.parent.mkdir(parents=True, exist_ok=True)
     local.write_text(text)
+    started = time.monotonic()
+    r.section("run")
     for u in uploads:
-        u.run()
-    rc = ctx.transport.run(text, f"{c.log_dir}/{name}.sh")
+        u.run(echo=lambda cmd: r.line(f"↑ $ {cmd}", "dim"))
+    rc = ctx.transport.run(text, f"{c.log_dir}/{name}.sh", output=r.output)
+    took = f"{time.monotonic() - started:.0f} s"
     if rc != 0:
-        raise O.Refused(f"script failed ({rc}); see {local}")
-
-
-# ---------------------------------------------------------------- output
-
-def print_summary(stage: Stage, plan: A.Plan, found: list[str], dry_run: bool = False) -> None:
-    target = f" → {stage.release}" if stage.release else ""
-    print(f"{stage.command} {stage.instance}{target}")
-    for line in ["", *found, "", *format_plan(plan, dry_run)]:
-        print(line)
-
-
-def print_uploads(uploads: list[LocalCommand]) -> None:
-    for u in uploads:
-        print("  upload: " + u.render())
-
-
-def print_script(text: str) -> None:
-    """--script: the rendered script, before it runs (or instead, in a dry run)."""
-    print("\n  script\n")
-    print(text)
+        r.result(False, "FAILED", f"exit {rc} after {took}; the undo steps ran. Script: {local}")
+        raise Aborted(f"script failed ({rc})")
+    r.result(True, f"DONE in {took}", f"script stored as {c.log_dir}/{name}.sh")
 
 
 # ---------------------------------------------------------------- install
 
-def install_stage(ctx: Context, x: str, args, *, prepare: bool = False, number=None) -> tuple[Stage, dict]:
+def install_stage(ctx: Context, x: str, args, *, prepare: bool = False, number=None,
+                  chapter=None) -> Stage:
     c = ctx.config
     workdir = Path(c.project_dir)
-    result: dict = {}
+    rids: list[ReleaseId] = []      # the build step's release id, for the plan
 
-    def build_step(st: P.State) -> Build | None:
+    def build_step(st: P.State, r: Report) -> Build | None:
         if not st.python:
             raise O.Refused("the target has no usable python3")
         rid = release_id(workdir, st.python[0] + st.python[1], args.ref or "HEAD")
-        result["release"] = rid
+        rids.append(rid)
         rec = st.releases.get(rid.id)
         if isinstance(rec, dict) and rec.get("sha") == rid.sha and not rid.dirty:
             return None
+        r.section("build", rid.id)
         if not args.ref:
             return build(c, rid, st.python, workdir)
         with tempfile.TemporaryDirectory(prefix="sepideploy-") as tmp:
@@ -198,14 +203,15 @@ def install_stage(ctx: Context, x: str, args, *, prepare: bool = False, number=N
                 LocalCommand(("git", "worktree", "remove", "--force", str(tree)), str(workdir)).run()
 
     def plan(st: P.State, built: Build | None, ts: str) -> A.Plan:
-        rid: ReleaseId = result["release"]
+        rid = rids[-1]
         p = O.install(c, st, built, overwrite=args.overwrite, release_id=rid.id, sha=rid.sha,
                       dirty=rid.dirty, ts=ts)
         if prepare:
             p.actions.insert(0, A.PrepareDirectories(x))
         return p
 
-    return Stage("install", x, O.probe_install(c), plan, build_step, number, facts=INSTALL_FACTS), result
+    return Stage("install", x, O.probe_install(c), plan, build_step, number, facts=INSTALL_FACTS,
+                 chapter=chapter)
 
 
 # ---------------------------------------------------------------- commands
@@ -215,8 +221,7 @@ def cmd_prepare(ctx, x, args):
 
 
 def cmd_install(ctx, x, args):
-    stage, _ = install_stage(ctx, x, args)
-    run_stage(ctx, stage)
+    run_stage(ctx, install_stage(ctx, x, args))
 
 
 def cmd_activate(ctx, x, args):
@@ -255,18 +260,19 @@ def cmd_cleanup(ctx, x, args):
 
 
 def cmd_update(ctx, x, args):
+    """Three stages, each a chapter of its own (4.7)."""
     c = ctx.config
-    stage, result = install_stage(ctx, x, args, prepare=True, number=1)
-    run_stage(ctx, stage)
-    rid = result["release"].id
+    rid = run_stage(ctx, install_stage(ctx, x, args, prepare=True, number=1, chapter="1/3 install")).release
     if ctx.dry_run:
-        print(f"activate {x}: planned after stage 1 (install of {rid})")
-        print("cleanup: planned after stage 2")
+        r = Report(ctx.style)
+        r.title(f"update {x} → {rid} (2/3 activate, 3/3 cleanup) on {ctx.transport.host}", True)
+        r.line("planned only after stage 1 has run: their probes need the installed release")
         return
     run_stage(ctx, Stage("update", x, O.probe_instance(c, x, rid),
                          lambda st, b, ts: O.activate(c, st, x, rid, ts=ts), number=2, release=rid,
-                         facts=ACTIVATE_FACTS))
-    cmd_cleanup(ctx, x, args)
+                         facts=ACTIVATE_FACTS, chapter="2/3 activate"))
+    run_stage(ctx, Stage("cleanup", x, O.probe_cleanup(c), lambda st, b, ts: O.cleanup(c, st),
+                         number=3, facts=CLEANUP_FACTS, chapter="3/3 cleanup"))
 
 
 def cmd_restart(ctx, x, args):
@@ -361,6 +367,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("-n", "--dry-run", action="store_true", help="probe and print the plan; run nothing")
     p.add_argument("--script", action="store_true", help="also print the probe and the script")
     p.add_argument("--yes", action="store_true")
+    p.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                   help="color the output (default: only on a terminal without NO_COLOR)")
     p.add_argument("--project", default=".", help="the app's repository (default: .)")
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -406,7 +414,8 @@ def main(argv: list[str] | None = None) -> int:
         extra = shlex.split(getattr(args, "extra_pip_args", "") or "")
         if extra:
             c = dataclasses.replace(c, extra_pip_args=tuple(extra))
-        ctx = Context(c, Transport(c.install_host), args.dry_run, args.yes, show_script=args.script)
+        ctx = Context(c, Transport(c.install_host), args.dry_run, args.yes, show_script=args.script,
+                      style=screen_style(args.color))
         COMMANDS[args.command](ctx, args.instance or c.app_name, args)
     except Aborted:
         return 2

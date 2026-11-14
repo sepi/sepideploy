@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 import subprocess
 from dataclasses import dataclass
+from typing import Callable
 
 from .render import sh
 
@@ -22,8 +23,9 @@ class LocalCommand:
         cmd = sh(self.argv, user=None)
         return cmd if self.cwd == "." else f"(cd {shlex.quote(self.cwd)} && {cmd})"
 
-    def run(self) -> None:
-        print("  $ " + self.render(), flush=True)
+    def run(self, echo: Callable[[str], None] | None = None) -> None:
+        """Run it; `echo` gets the rendered command first (the report's `command`)."""
+        (echo or (lambda text: print("  $ " + text, flush=True)))(self.render())
         r = subprocess.run(list(self.argv), cwd=self.cwd)
         if r.returncode != 0:
             raise LocalError(f"command failed ({r.returncode}): {self.render()}")
