@@ -45,20 +45,30 @@ class Stage:
     release: str | None = None      # the release the stage switches to, for the facts
 
 
-def confirm(ctx: Context, x: str, plan: A.Plan) -> None:
-    destructive = plan.destructive
-    if not destructive:
+class Aborted(O.Refused):
+    """The run was stopped before anything ran; the reason is already in the output."""
+
+
+def confirm(ctx: Context, x: str, plan: A.Plan, ask: Callable[[str], str] = input) -> None:
+    """The confirm section: only for plans with destructive actions (4.4)."""
+    n = len(plan.destructive)
+    if not n:
         return
+    what = f"{n} destructive action{'' if n == 1 else 's'} (marked !)"
+    print("\n  confirm")
     if x in ctx.config.protected_instances:
-        raise O.Refused(f"{x} is protected; the plan contains destructive actions: "
-                        + ", ".join(a.summary() for a in destructive))
-    if ctx.yes or ctx.dry_run:
+        print(f"    refused: {x} is in protected_instances, and the plan has {what}")
+        raise Aborted("protected instance")
+    if ctx.dry_run:
+        print(f"    {what}; a real run asks you to type the instance name")
         return
-    print("destructive actions:")
-    for a in destructive:
-        print("  " + a.summary())
-    if input(f"type the instance name ({x}) to continue: ").strip() != x:
-        raise O.Refused("not confirmed")
+    if ctx.yes:
+        print(f"    {what}; confirmed by --yes")
+        return
+    print(f"    {what}. Type the instance name to run the plan; anything else aborts.")
+    if ask(f"    {x}: ").strip() != x:
+        print("  aborted: nothing was changed")
+        raise Aborted("not confirmed")
 
 
 def probe(ctx: Context, queries: list[P.Query]) -> P.State:
@@ -374,6 +384,8 @@ def main(argv: list[str] | None = None) -> int:
             c = dataclasses.replace(c, extra_pip_args=tuple(extra))
         ctx = Context(c, Transport(c.install_host), args.dry_run, args.yes)
         COMMANDS[args.command](ctx, args.instance or c.instance_name, args)
+    except Aborted:
+        return 2
     except (O.Refused, ConfigError, BuildError, TransportError, LocalError) as e:
         print(f"sepideploy: {e}", file=sys.stderr)
         return 2

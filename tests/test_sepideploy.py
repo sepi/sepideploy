@@ -574,6 +574,59 @@ class FactsTest(unittest.TestCase):
         self.assertIn("could not be read", dict(facts(C, st, "snapshot", X))["databases"])
 
 
+class ConfirmTest(unittest.TestCase):
+    PLAN = A.Plan([A.RestoreSnapshot(X, "/var/local/django/beta/snapshots/S", ())])
+
+    def run_confirm(self, answer=None, **ctx_kw):
+        import contextlib
+        import io
+        from sepideploy import cli
+        c = ctx_kw.pop("config", C)
+        ctx = cli.Context(c, None, ctx_kw.get("dry_run"), ctx_kw.get("yes", False))
+        asked = []
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                cli.confirm(ctx, X, self.PLAN, ask=lambda p: asked.append(p) or answer)
+                result = "ok"
+            except cli.Aborted:
+                result = "aborted"
+        return result, out.getvalue(), asked
+
+    def test_right_name_runs(self):
+        result, out, asked = self.run_confirm(answer=X)
+        self.assertEqual(result, "ok")
+        self.assertIn("  confirm", out)
+        self.assertIn("1 destructive action (marked !)", out)
+        self.assertEqual(asked, [f"    {X}: "])
+
+    def test_wrong_name_aborts(self):
+        result, out, _ = self.run_confirm(answer="staging")
+        self.assertEqual(result, "aborted")
+        self.assertIn("aborted: nothing was changed", out)
+
+    def test_protected_refuses_without_asking(self):
+        result, out, asked = self.run_confirm(answer=X, config=config(protected_instances=(X,)))
+        self.assertEqual((result, asked), ("aborted", []))
+        self.assertIn("is in protected_instances", out)
+
+    def test_yes_and_dry_run_do_not_ask(self):
+        for kw, text in (({"yes": True}, "confirmed by --yes"), ({"dry_run": "summary"}, "a real run asks")):
+            result, out, asked = self.run_confirm(**kw)
+            self.assertEqual((result, asked), ("ok", []))
+            self.assertIn(text, out)
+
+    def test_no_section_without_destructive_actions(self):
+        import contextlib
+        import io
+        from sepideploy import cli
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.confirm(cli.Context(C, None, None, False), X, A.Plan([A.RestartInstance(X)]),
+                        ask=lambda p: self.fail("asked"))
+        self.assertEqual(out.getvalue(), "")
+
+
 class FormatPlanTest(unittest.TestCase):
     def test_downtime_window_marks_and_notes(self):
         from sepideploy.report import format_plan
