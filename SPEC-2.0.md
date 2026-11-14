@@ -1,0 +1,924 @@
+# sepideploy 2.0
+
+sepideploy is a deployment tool for Python web apps (Django, gunicorn, nginx,
+systemd) on a bare Linux server. It installs each version of an app once as an
+immutable release with its own virtualenv. Several instances of the app, such
+as production and staging, run side by side, each with its own configuration,
+var data, systemd units and nginx site, and each linked to one release.
+Activating a release on an instance first takes a var data snapshot (files and
+PostgreSQL databases), then runs the Django migrations, so every instance
+switch can be rolled back. Var data snapshots can also be restored, copied to
+another instance, downloaded and uploaded. Every instance switch is recorded in
+the instance's release history. Every command executed on the remote machine
+can be reviewed beforehand as a shell script and is stored afterwards. The tool
+is agentless: it runs on the developer's machine and needs nothing on the
+server besides ssh, sudo and standard system tools.
+
+Migrating from 1.x is described in `MIGRATION-1.x.md`.
+
+## 1 Concepts
+
+### 1.1 Release
+
+A release is an installed build of the app and its dependencies. It is
+identified by a release id derived from git. A release is installed once and
+never modified afterwards.
+
+### 1.2 Instance
+
+An instance is one running deployment of the app. It consists of its
+configuration, var data, socket, systemd units and nginx site. Each instance
+links to exactly one release, its current release. A release may be linked by
+any number of instances.
+
+### 1.3 Var data
+
+Var data is an instance's state. It consists of the files in the instance's
+`var_dirs` (e.g. `db/`, `media/`) and its databases.
+
+### 1.4 Snapshot
+
+A snapshot is a serialized copy of an instance's var data, stored on the
+server. sepideploy takes one before every activation and every restore; the
+user can take more at any time.
+
+### 1.5 Release history
+
+Every switch of an instance's current release leaves a link to the release
+being replaced, named by the time of the switch. These links form the
+instance's release history and are the targets of rollbacks.
+
+### 1.6 App
+
+An app is the Python project that sepideploy deploys: a git repository with a
+`pyproject.toml`, pinned dependencies, systemd unit templates and, for web
+apps, an nginx snippet. What exactly an app has to provide is listed in 5.5.
+
+## 2 On the server
+
+### 2.1 Roots and layout
+
+All server paths derive from six roots, `app_name`, the instance name and
+the release id. The roots follow the FHS: installed software lives in
+`/usr/local`, everything that changes while the system runs in `/var`.
+
+| Root           | Default                         | Holds                                                     |
+|----------------|---------------------------------|-----------------------------------------------------------|
+| `lib_root`     | `/usr/local/lib/django`         | releases and uploads during installs                      |
+| `etc_root`     | `/usr/local/etc/django`         | instance configuration                                    |
+| `var_root`     | `/var/local/django`             | per instance: release links, records, var data, snapshots |
+| `log_root`     | `/var/log/sepideploy`           | scripts that ran                                          |
+| `systemd_root` | `/usr/local/lib/systemd/system` | unit files                                                |
+| `nginx_root`   | `/etc/nginx`                    | nginx server blocks and snippets                          |
+
+```
+<lib_root>/<app_name>/
+├── incoming/<id>/              (during install)
+└── releases/<id>/
+    ├── bin/
+    ├── static
+    ├── units/
+    ├── nginx.conf
+    └── RELEASE
+
+<etc_root>/<instance>/
+├── .env                        (written by the admin)
+└── environment                 (proxy variables, if configured)
+
+<var_root>/<instance>/
+├── current-release -> <lib_root>/<app_name>/releases/<id>
+├── previous-release-<YYYYMMDDTHHMMSSZ> -> <lib_root>/<app_name>/releases/<id>   (one per switch)
+├── databases
+├── units
+├── <var_dirs>/
+└── snapshots/<snapshot id>/
+    ├── files/
+    ├── db/<alias>.dump
+    ├── SNAPSHOT
+    └── SHA256SUMS
+
+<log_root>/<app_name>/<script name>.sh
+
+<systemd_root>/<unit>@<instance>.<type>
+<nginx_root>/sites-available/<instance>
+<nginx_root>/sites-enabled/<instance> -> ../sites-available/<instance>
+<nginx_root>/sepideploy/<instance>.conf
+```
+
+Others write these paths:
+
+| Path                                                     | Written by                      |
+|----------------------------------------------------------|---------------------------------|
+| `<etc_root>/<instance>/.env`                             | the admin                       |
+| `/etc/systemd/system/<target>.wants/<unit>@<instance>.*` | `systemctl enable`              |
+| `/etc/systemd/system/<unit>@<instance>.<type>.d/*.conf`  | the admin (`systemctl edit`)    |
+| `/run/<instance>/<instance>.sock`                        | systemd (`RuntimeDirectory=%i`) |
+
+Locally, sepideploy uses `dist/releases/<id>/` (builds), `dist/scripts/`
+(rendered scripts), `dist/snapshots/<instance>/` (downloaded snapshots) and
+`sepideploy.local.toml` (local configuration).
+
+- Links within a root are relative (e.g. `static`, `sites-enabled/<instance>`).
+  Links between roots are absolute (`current-release`, `previous-release-…`),
+  so `ls -l` shows directly which release an instance runs, and they keep
+  working if a root or one of its parents is itself a link.
+- `cleanup` and `status` find an app's instances by scanning
+  `<var_root>/*/current-release` for targets below
+  `<lib_root>/<app_name>/releases/`.
+- Everything sepideploy creates is owned by root, except the `var_dirs`, which
+  are owned by `user` (default `www-data`).
+
+Example for `app_name` `my_app`, instance `staging.example.org`, release
+`v1.2.0-py311` and the default roots:
+
+```
+/usr/local/lib/django/my_app/releases/v1.2.0-py311/bin/gunicorn
+/usr/local/lib/django/my_app/releases/v1.2.0-py311/static -> lib/python3.11/site-packages/my_app_static
+/var/local/django/staging.example.org/current-release
+    -> /usr/local/lib/django/my_app/releases/v1.2.0-py311
+/var/local/django/staging.example.org/previous-release-20261112T101500Z
+    -> /usr/local/lib/django/my_app/releases/v1.1.0-py311
+/var/local/django/staging.example.org/snapshots/20261112T101500Z-pre-v1.2.0-py311/db/default.dump
+/usr/local/lib/systemd/system/my_app@staging.example.org.service
+/var/log/sepideploy/my_app/20261112T101500Z-activate-staging.example.org.sh
+/etc/nginx/sepideploy/staging.example.org.conf
+```
+
+### 2.2 Releases
+
+The release id is derived from the git state of the app's repository:
+
+| HEAD                            | Id                          |
+|---------------------------------|-----------------------------|
+| tagged                          | `<tag>-py<XY>`              |
+| untagged, tag in history        | `<last tag>+g<sha>-py<XY>`  |
+| no tag in history               | `g<sha>-py<XY>`             |
+| dirty tree (`--overwrite` only) | any of the above + `.dirty` |
+
+`<sha>` is the commit's sha, shortened to 12 hex digits, and `<XY>` the
+version of the server's `python3`. Release ids are only meaningful if the
+dependencies are pinned and tags are never moved.
+
+A release is a venv. All commands except `install` and `cleanup` rely only on
+these entries (the release contract):
+
+- `bin/` holds the entry points, e.g. `gunicorn` and `<app_name>-manage`.
+- `static` links to `lib/python<X.Y>/site-packages/<app_name>_static`.
+- `units/` holds the app's systemd unit templates (see 2.4).
+- `nginx.conf` holds the app's nginx snippet, if the app has one (see 2.5).
+- `RELEASE` records the id, type, commit sha, tag, app version, Python version
+  and install time. It is written last, so a release without `RELEASE` is
+  incomplete.
+
+Three rules keep releases reliable:
+
+- A release is built at its final path `releases/<id>` and never moved,
+  because venv scripts hard-code the venv's path.
+- A release is never modified after install. `install --overwrite` replaces
+  it as a whole (see 3.2).
+- A release that any instance links as `current-release` is never deleted.
+
+### 2.3 Instances
+
+An instance's directory `<var_root>/<instance>/` holds, besides its var data
+and snapshots, its release links and records:
+
+- `current-release` links to the instance's release, with an absolute path.
+  It is switched atomically with
+  `ln -s <target> current-release.new && mv -T current-release.new current-release`.
+- `previous-release-<YYYYMMDDTHHMMSSZ>` (ISO 8601 basic format, UTC) is
+  created by every switch and links the release being replaced. An instance's
+  first switch creates none. Together, these links are the release history:
+  each one records which release ran until when. They are never deleted
+  automatically. `cleanup` may delete their releases; the links then dangle
+  but still name the release id.
+- `databases` lists the instance's databases (see 2.7).
+- `units` lists the names of the instance's unit files (see 2.4).
+
+The instance's configuration lives in `<etc_root>/<instance>/`. The admin
+writes `.env`. If a proxy is configured, `environment` holds `https_proxy`,
+`HTTPS_PROXY`, `no_proxy` and `NO_PROXY`; units that need them opt in with
+`EnvironmentFile=-<etc_root>/%i/environment`.
+
+Paths inside unit files and the nginx snippet point through `current-release`.
+systemd and nginx therefore follow a switch as soon as a process starts or a
+file is opened; a running process keeps its release:
+
+| File          | Path                                                                           |
+|---------------|--------------------------------------------------------------------------------|
+| unit files    | `ExecStart=<var_root>/%i/current-release/bin/…`                                |
+| nginx snippet | `alias <var_root>/<instance>/current-release/static;`                          |
+| nginx snippet | `alias <var_root>/<instance>/media;`, socket `/run/<instance>/<instance>.sock` |
+
+### 2.4 systemd units
+
+- Each release carries the app's unit templates in `units/` (see 5.5).
+  sepideploy installs no templates. Instead, each instance gets
+  instance-specific unit files: the templates of its release, copied unchanged
+  to `<systemd_root>/<unit>@<instance>.<type>`. A release's units therefore
+  apply only to the instances linking it.
+- Unit files are not rendered by sepideploy. They contain the absolute paths
+  of the configured roots as plain text, which must therefore match the
+  configuration, and use systemd's `%i` for the instance.
+- `<systemd_root>` defaults to `/usr/local/lib/systemd/system`, the directory
+  of the unit search path meant for locally installed software. This leaves
+  `/etc/systemd/system` to the admin: drop-ins there (`systemctl edit`) take
+  precedence and survive switches.
+- Whether a unit is enabled is the admin's decision. sepideploy enables only
+  the main service `<app_name>@<instance>.service`, on an instance's first
+  activation. It never enables a timer: timers run jobs that change data or
+  send mail, so the admin starts each one explicitly with
+  `systemctl enable --now <unit>@<instance>.timer`. `systemctl disable`,
+  `enable` and `mask` by the admin persist across switches (see 3.3).
+
+### 2.5 nginx site
+
+An instance's nginx configuration consists of two files with different
+owners:
+
+| File                                      | Content                                                   | Owner                         |
+|-------------------------------------------|-----------------------------------------------------------|-------------------------------|
+| `<nginx_root>/sites-available/<instance>` | the server block: `listen`, `server_name`, TLS, `include` | the instance (admin, certbot) |
+| `<nginx_root>/sepideploy/<instance>.conf` | the app's snippet: locations, `proxy_pass`, headers, …    | the release                   |
+
+The server block is created by sepideploy on the instance's first activation,
+from a template built into sepideploy, the same for every app and instance:
+
+```nginx
+server {
+    listen 80;
+    listen [::]:80;
+    server_name <nginx_server_name>;
+    include <nginx_root>/sepideploy/<instance>.conf;
+}
+```
+
+A relative link in `sites-enabled/` enables it. After that, sepideploy never
+writes it again: it belongs to the instance. The admin runs certbot
+(`certbot --nginx`), which adds TLS and a redirect to it, and may add anything
+else, e.g. access restrictions for a staging instance. The probe checks that
+the `include` is still there and warns if it is not.
+
+The snippet is the repository's `nginx.conf`, carried by each release:
+
+- It contains only directives that are valid inside a server block, such as
+  `location`, `proxy_pass` and `client_max_body_size`.
+- It contains the absolute paths of the configured roots as plain text. The
+  only value substituted is `@instance@`, the instance name. Any other `@…@`
+  left in the file stops the build.
+- Every switch writes the snippet of the new release, so code and nginx
+  configuration always match, also after a rollback. certbot does not touch
+  the snippet, since it contains no `server_name`.
+
+While an instance is stopped (during `activate` and `restore`), nginx cannot
+reach its socket. The snippet should therefore show a maintenance page, with
+status 503 so that clients and search engines treat it as temporary:
+
+```nginx
+error_page 502 504 =503 /maintenance.html;
+location = /maintenance.html {
+    root /var/local/django/@instance@/current-release/static/;
+    internal;
+    add_header Retry-After 120 always;
+}
+```
+
+The page is part of the app's static files, so it is versioned with the app.
+nginx shows it whenever the app does not answer, also after a crash. Apps
+without `nginx.conf` get neither file.
+
+### 2.6 Var data and snapshots
+
+An instance's var data consists of `<var_root>/<instance>/<var_dirs>/`, owned
+by `user`, and the databases listed in the instance's `databases`.
+
+A snapshot's id is `<YYYYMMDDTHHMMSSZ>-<label>`. The label is given by the
+user (default `manual`), or is `pre-<release id>` for snapshots taken by
+`activate` and `pre-restore` for those taken by `restore`.
+
+A snapshot contains:
+
+- `files/`, a copy of `var_dirs`, made with `rsync --link-dest` against the
+  previous snapshot, so unchanged files are hard links;
+- `db/<alias>.dump`, a `pg_dump -Fc` of each PostgreSQL database;
+- `SNAPSHOT`, which records the instance, the release linked at the time, the
+  label, the time, and for each database alias its name, owner role and
+  extensions;
+- `SHA256SUMS`, the checksums of the dumps (not of `files/`).
+
+Snapshots are owned by root with mode `0700`. They contain personal data, so
+they are transferred only over ssh, and local copies in `dist/snapshots/` are
+git-ignored.
+
+### 2.7 Django apps
+
+An app counts as a Django app if its release has `bin/<app_name>-manage`.
+
+- `manage` runs `<release>/bin/<app_name>-manage` as
+  `sudo -u <user> env DJANGO_INSTANCE=<instance> <manage_env>`, where
+  `manage_env` defaults to `DJANGO_CONFIGURATION=Prod`.
+- The `databases` file is derived from the app's `DATABASES` setting, read
+  with `manage shell -c`. It records, for each alias:
+  - for PostgreSQL (`postgresql` and `postgis` engines): the database name and
+    the owner role (`USER`);
+  - for SQLite: the path; the file itself is covered by `var_dirs`.
+
+  The file is refused if a PostgreSQL `HOST` is not local (empty,
+  `localhost`, `127.0.0.1`, `::1`, or a socket directory), if the owner role
+  does not exist, or if another instance's `databases` names the same
+  database.
+- `activate` runs `check` and `migrate`.
+- After a restore, sepideploy runs
+  `<app_name>-manage post_restore --source <instance>` if the app defines that
+  command. An app uses it, for example, to set the `Site` domain to the
+  target's and to empty the outgoing mail queue.
+
+Other apps have no activation steps, and their snapshots contain files only.
+
+## 3 Lifecycle
+
+This section follows the order of a first deployment. Each step is a command
+(see 5.1); section 4 describes how commands run.
+
+### 3.1 Preparing an instance
+
+`prepare` sets up the directories of an instance:
+
+- It creates `<lib_root>/<app_name>/{releases,incoming}`,
+  `<var_root>/<instance>/`, `<log_root>/<app_name>/` and `<systemd_root>`.
+- It sets `<etc_root>/<instance>/` to group `<user>`, `g+r`, `o-rwx`.
+- If `https_proxy` or `no_proxy` is set, it writes
+  `<etc_root>/<instance>/environment` with mode `0640` and group `<user>`.
+- It creates the missing `<var_root>/<instance>/<var_dirs>/` and sets group
+  `<user>`, `g+rwx`, `o-rwx` on the directories themselves, not on their
+  contents.
+
+`prepare` can be run any number of times. It never writes unit files or nginx
+files. The admin writes `.env` and creates the PostgreSQL databases and
+roles.
+
+### 3.2 Installing a release
+
+`install [--ref <git ref>] [--overwrite] [--extra-pip-args <args>]` builds a
+release locally and installs it on the server, which needs no network access
+for it:
+
+1. sepideploy determines the release id (see 2.2). If a complete release with
+   the same sha already exists, there is nothing to do. If the existing
+   release has a different sha, or the working tree is dirty, the install is
+   refused unless `--overwrite` is given.
+2. It builds the release locally into `dist/releases/<id>/`, always from
+   scratch:
+   - it runs `collectstatic`, if `<app_name>/manage.py` exists, and builds the
+     app's wheel;
+   - it collects a wheel for every entry of `requirements.txt`: wheels that
+     exist for the server's Python version and platform are downloaded;
+     others, such as git dependencies, are built locally, which works for
+     pure-Python packages and, for compiled ones, only if the local Python
+     version and platform match the server's;
+   - it copies the unit templates and `nginx.conf`, and refuses other files
+     named `*@.service` or `*@.timer` and placeholders other than
+     `@instance@`;
+   - it writes `BUILD` with the id, the sha and the app version.
+3. It uploads the build to `<lib_root>/<app_name>/incoming/<id>/`.
+4. On the server, it removes an incomplete `releases/<id>`.
+5. With `--overwrite`, it stops the instances linking `<id>` and moves
+   `releases/<id>` to `releases/<id>.old`.
+6. It creates the venv and installs the uploaded wheels as a fixed set
+   (`pip install --no-index --no-deps`). Since `requirements.txt` is fully
+   pinned, this set is the complete resolution; pip never follows direct URLs
+   in the app's metadata, and no package code runs during the install. It
+   then runs `pip check`, links `static` and copies the units and
+   `nginx.conf`.
+7. It writes `RELEASE`, removes `releases/<id>.old` and `incoming/<id>`, and
+   starts the instances stopped in step 5.
+
+If the install fails, `releases/<id>` stays incomplete and `incoming/<id>` is
+kept for inspection; with `--overwrite`, `.old` is moved back. `--ref` builds
+from the given commit in a temporary worktree. `--overwrite` runs no
+migrations; `activate` does that. `extra_pip_args` (or `--extra-pip-args`) is
+appended to every pip call.
+
+### 3.3 Activating a release
+
+`activate --release R` switches instance X to the installed release R:
+
+1. If R already is X's current release, there is nothing to do. If R is
+   incomplete, the activation is refused.
+2. sepideploy runs `check` with R against X's configuration and reads X's
+   databases with R (see 2.7). If R has `nginx.conf`, it also tests R's
+   snippet: it puts the snippet in place (and, if X has no server block yet,
+   the server block too), runs `nginx -t` and restores the previous state,
+   without reloading nginx. If any of this fails, it aborts and leaves X
+   untouched.
+3. It stops X: of X's units and the unit names R would give X, those that are
+   active, first the timers, then other services (running jobs), then the
+   main service.
+4. It takes the snapshot `pre-<R>` (see 3.5).
+5. It runs `migrate` with R. If that fails, it restores the snapshot, starts
+   X on its current release (if it has one) and aborts.
+6. It switches X to R:
+   1. it creates `previous-release-<ts>` (except on X's first switch) and
+      relinks `current-release`;
+   2. it runs `systemctl disable` for every name of X's old and new units
+      that is not masked;
+   3. it removes X's old unit files, copies R's, writes `<var_root>/X/units`
+      and runs `daemon-reload`;
+   4. it runs `systemctl enable` for each unit that was enabled before and is
+      not masked, and for the main service if it did not exist before. Timers
+      that are new to X stay disabled; the summary lists them with the command
+      to enable them;
+   5. if R has `nginx.conf`, it writes X's snippet from it, creates X's server
+      block if X has none (see 2.5), runs `nginx -t` and
+      `systemctl reload nginx`.
+7. It starts X: first the main service, then X's enabled timers.
+
+`activate` starts only the timers the admin has enabled, so on a new instance,
+for example a test copy with production data, no job runs until the admin
+enables it. The `pre-<R>` snapshot and the `previous-release-…` link share the
+same timestamp.
+
+### 3.4 Rolling back
+
+`rollback [--to <YYYYMMDDTHHMMSSZ>] [--restore]` switches an instance back to
+a previous release:
+
+- The target is the release of `previous-release-<to>`, by default of the
+  newest `previous-release-…` link. A second rollback without `--to`
+  therefore returns to the release just left.
+- The target release must be installed. If it was deleted,
+  `install --ref <git ref>` rebuilds it first.
+- Without `--restore`, sepideploy stops the instance, switches it (as in 3.3
+  step 6, including the nginx snippet) and starts it. The var data stays at
+  the newer schema.
+- With `--restore`, sepideploy runs `restore --relink` with the snapshot that
+  has the target link's timestamp. That snapshot was taken by the `activate`
+  that replaced the target release, so it records that release. If there is
+  no such snapshot (links created by `rollback` have none), the rollback is
+  refused. All data written since the snapshot is lost; the confirmation
+  shows the snapshot's age.
+
+### 3.5 Snapshots
+
+`snapshot [--label L] [--stop]` takes a snapshot of an instance:
+
+- It dumps the databases first (`pg_dump -Fc` as `postgres`), then copies the
+  files, then writes `SHA256SUMS`.
+- By default the snapshot is taken while the instance runs; `--stop` stops
+  the instance for the duration. Snapshots taken by `activate` and `restore`
+  are always taken with the instance stopped.
+- A live snapshot is refused if `databases` lists SQLite databases.
+
+`restore S [--from Y] [--relink]` restores snapshot S of instance Y (by
+default the instance itself) into instance X:
+
+1. The restore is destructive, so the user confirms it (see 4.4). It is
+   refused, leaving X untouched, if X's `databases` lacks an alias of S, if
+   an owner role is missing, or, with `--relink`, if S's release is not
+   installed.
+2. sepideploy stops X and takes a `pre-restore` snapshot of X.
+3. It restores the files with `rsync -a --delete` from `S/files/` and sets
+   their owner to `<user>`.
+4. For each alias of S, it restores into X's database of that alias:
+   - it drops the database (`WITH (FORCE)`) and creates it again, owned by
+     the owner role;
+   - it revokes `CONNECT` and `TEMPORARY` on it from `PUBLIC`;
+   - it creates S's extensions as superuser;
+   - it revokes `CREATE` on schema `public` from `PUBLIC`;
+   - it runs
+     `pg_restore --no-owner --no-privileges --role=<owner> --exit-on-error -j 4 -L <list>`.
+     The list (`pg_restore -l | grep -v …`) leaves out `EXTENSION` and
+     `COMMENT … EXTENSION` entries, `COMMENT … SCHEMA public`, and the
+     `TABLE DATA` of extension configuration tables such as `spatial_ref_sys`.
+5. It runs `post_restore --source Y`, if the app defines it.
+6. With `--relink`, it switches X to S's release.
+7. It starts X.
+
+`download-snapshot S` saves a snapshot as a tar file to
+`dist/snapshots/<instance>/`; `upload-snapshot F` puts one into the instance's
+`snapshots/`, refusing an existing id. Both verify the dumps with
+`sha256sum -c`.
+
+### 3.6 Cleaning up
+
+`cleanup` removes what is no longer needed:
+
+- It deletes releases that no instance links as `current-release`, keeping
+  the newest `keep_releases`.
+- It deletes automatic snapshots (`pre-…`) beyond the newest `keep_snapshots`
+  per instance. Labelled snapshots are only deleted by hand.
+- It deletes leftovers in `incoming/`.
+- It keeps all `previous-release-…` links and the scripts in `<log_root>`.
+
+### 3.7 Updating
+
+`update` runs `prepare` and `install`, then `activate` of the release just
+installed, then `cleanup`, each `activate` and `cleanup` as a stage of its own
+with its own probe. It is the usual command after the first deployment.
+
+## 4 How it runs
+
+### 4.1 Overview
+
+sepideploy runs only on the developer's machine. On the target, the server
+given by `install_host`, it runs shell scripts that it rendered itself. It
+prefixes each privileged command with an explicit `sudo`. No sepideploy code
+is installed on the server.
+
+sepideploy reaches the target in one of two ways:
+
+- Over ssh, as the ssh user, for any host name in `install_host`, including
+  `localhost`.
+- Directly, without ssh, if `install_host` is `local`. The target is then the
+  machine sepideploy runs on, which needs no `sshd`. Everything else is the
+  same.
+
+### 4.2 Stages
+
+A command consists of one or more stages. A stage is defined by a probe and
+an operation; `install` adds a build step. sepideploy runs every stage with
+the same loop:
+
+```python
+for stage in command.stages(config, args):
+    state = transport.probe(stage.probe)
+    build = stage.build(config, state) if stage.build else None   # install only
+    plan  = stage.plan(config, state, build)                     # actions + uploads
+    confirm_if_needed(plan)
+    transport.upload(plan.uploads)
+    transport.run(render(plan.actions))
+```
+
+1. **Probe:** a read-only script runs on the server and prints the state the
+   stage needs as tab-separated lines (`<key>\t<value>…`). The probe is not
+   stored.
+2. **Build** (only `install`): sepideploy builds the release locally (see
+   3.2). The build comes before planning because the plan needs the app's
+   version. It runs only if the release is not installed yet.
+3. **Plan:** sepideploy computes, locally and only from the configuration, the
+   probe output and the build, a plan (see 4.4).
+4. **Confirm:** if the plan contains destructive actions (see 4.4),
+   sepideploy shows the plan's summary and asks for confirmation.
+5. **Upload:** the transport copies the plan's uploads to the target.
+6. **Run:** the plan is rendered to a script, which is saved to
+   `dist/scripts/`, copied to `<log_root>/<app_name>/` and run there:
+
+```
+ssh <install_host> bash -s < <probe>
+rsync … <src> <install_host>:<dst>
+ssh <install_host> 'sudo install -D -m 0644 /dev/stdin <log_root>/<app_name>/<name>.sh \
+    && bash <log_root>/<app_name>/<name>.sh' < dist/scripts/<name>.sh
+```
+
+The transport is the only part that knows how the target is reached. With
+`install_host = "local"`, the same commands run without `ssh <install_host>`.
+
+- A command needs a new stage only where a decision depends on the output of
+  an earlier stage, e.g. on `manage` of a release that was just installed.
+- Each stage has one timestamp (`<YYYYMMDDTHHMMSSZ>`, UTC), taken when
+  planning. It is used for the stage's script name
+  (`<timestamp>-<command>-<instance>[-<stage>]`), snapshot ids and
+  `previous-release-…` links.
+- Two commands are not staged. `manage -- <args>` runs as
+  `ssh -t <install_host> sudo -u <user> env … <app_name>-manage <args>`, with
+  a terminal when stdin is one (e.g. for `createsuperuser`).
+  `download-snapshot` runs `ssh <install_host> sudo tar -c …`.
+
+### 4.3 Scripts
+
+- Every script starts with `#!/bin/bash` and `set -euo pipefail`, then header
+  comments with the command, the instance, the time, the probe values used
+  and the plan's summary. Each action starts with a comment line.
+- It uses absolute paths and no variables; values are inlined and quoted with
+  `shlex.quote`.
+- Besides plain commands, it uses only: a preflight block at the start, a
+  `trap … EXIT` for undo (both derived, see 4.4), `if ! …; then …; exit 1; fi`
+  for a fallback, `[ -e … ] || …`, pipelines, and here-documents with a quoted
+  delimiter for file contents.
+- Each command states its user: root as `sudo <cmd>`, other users as
+  `sudo -u <user> env … <cmd>`, and no prefix only for commands that need no
+  privileges.
+- Probes follow the same conventions, may also use loops and shell variables,
+  and contain only read-only commands.
+
+### 4.4 The plan
+
+Operations are pure functions `(config, state, build) -> Plan`, where `state`
+is the parsed probe output and `build` the result of the build step, if any.
+A plan consists of actions and uploads. An action says what happens, in
+sepideploy's own terms, with all decisions already made; it contains no
+commands. The uploads are the local paths that must be on the target before
+the script runs. No code other than the render functions and the stage loop
+writes to the file system or runs commands.
+
+Actions are frozen dataclasses. Each action type also declares whether it is
+destructive (it can destroy data that no snapshot of this plan keeps), its
+undo (what reverses it if a later step fails), and its requirements (the
+commands and the disk space it needs on the target):
+
+| Action                                                      | Meaning                                                  | Destructive      | Undo                                          |
+|-------------------------------------------------------------|----------------------------------------------------------|------------------|-----------------------------------------------|
+| `PrepareDirectories(instance)`                              | directories and permissions (3.1)                        | no               |                                               |
+| `CreateRelease(release, overwrite, linking_instances)`      | venv, packages, `static`, units, `nginx.conf`, `RELEASE` | with `overwrite` | restore `.old`, start the stopped instances   |
+| `RemoveRelease(release)`                                    | delete a release no instance links                       | yes              |                                               |
+| `WriteDatabases(instance, databases)`                       | the instance's `databases` file                          | no               |                                               |
+| `TestNginxSnippet(instance, release)`                       | `nginx -t` with R's snippet in place                     | no               | restore the previous snippet and server block |
+| `StopInstance(instance, units)`                             | stop the active units                                    | no               | `StartInstance(instance, units)`              |
+| `StartInstance(instance, units)`                            | start the main service and the enabled timers            | no               |                                               |
+| `TakeSnapshot(instance, id, databases, link_dest, release)` | dumps, files, `SNAPSHOT`, `SHA256SUMS`                   | no               |                                               |
+| `RestoreSnapshot(instance, snapshot, source, databases)`    | files and databases from a snapshot (3.5)                | yes              | none; the `pre-restore` snapshot is kept      |
+| `RemoveSnapshot(instance, id)`                              | delete a snapshot                                        | yes              |                                               |
+| `ExtractSnapshot(instance, id)`                             | unpack and verify an uploaded snapshot                   | no               |                                               |
+| `Migrate(instance, release, on_failure)`                    | `migrate`; on failure `on_failure`, then abort           | no               |                                               |
+| `PostRestore(instance, release, source)`                    | `post_restore --source`                                  | no               |                                               |
+| `SwitchRelease(instance, from_, to, timestamp)`             | `previous-release-<ts>` and `current-release`            | no               |                                               |
+| `ReplaceUnits(instance, old, new, enable)`                  | disable, replace, `daemon-reload`, enable                | no               |                                               |
+| `WriteNginxSnippet(instance, release)`                      | the instance's snippet, `nginx -t`, reload               | no               | restore the previous snippet, reload nginx    |
+| `CreateServerBlock(instance, server_name)`                  | the server block and its link                            | no               |                                               |
+| `RestartService(instance)`                                  | `systemctl restart` of the main service                  | no               |                                               |
+| `CleanIncoming(paths)`                                      | delete leftovers in `incoming/`                          | no               |                                               |
+
+From these declarations, the renderer derives:
+
+- **Confirmation:** a plan with destructive actions is confirmed by typing
+  the instance's name (`--yes` skips this). Instances listed in
+  `protected_instances` refuse such plans entirely.
+- **Undo:** the renderer keeps a stack of the undo actions of the actions
+  rendered so far and sets the `trap` to run them in reverse order. When an
+  action's effect ends as planned (e.g. `StartInstance(X)` after
+  `StopInstance(X)`), its undo is removed from the stack.
+- **Preflight:** the script first checks `command -v` for every command
+  needed, and, per file system, the estimated sizes against the available
+  space (`df`). The estimates come from the probe: database sizes plus `du`
+  of `var_dirs` for snapshots, the snapshot's size for restores, twice the
+  uploaded build for releases. If any check fails, the script stops before
+  its first action.
+
+Besides the render functions, `summary(actions)` prints one line per action:
+what happens and why. Quoting and `sudo` prefixes are produced by a handful of
+helpers, which all render functions use.
+
+Stages after the first are planned only after the previous stage has run,
+from their own probe, so every operation is planned from the actual state of
+the target.
+
+### 4.5 Invariants and checks
+
+The design guarantees the following:
+
+- Var data is only changed while the instance is stopped and after a snapshot
+  has been taken.
+- Nothing is changed before the preflight checks have passed. A script aborts
+  on the first failed command (`set -e`), and the undo actions of what it did
+  so far run (`trap`); in particular, an instance that it stopped is started
+  again.
+- Only switching changes which release an instance runs, and only switching
+  writes `current-release`, `previous-release-…`, unit files and the nginx
+  snippet. After every switch, an instance's unit files and nginx snippet are
+  those of its current release.
+- Every write on the server comes from a script stored in `<log_root>`,
+  except uploads and `manage`. Probes only read.
+- Snapshot and restore take the databases from the `databases` file, not from
+  the release, so they work even when the linked release is broken.
+
+The operations are written to produce only plans with these properties. The
+tests assert them on the actions of every test scenario (see 7.3):
+
+- Every `StopInstance(X)` is followed by a `StartInstance(X)`.
+- `RestoreSnapshot(X)` and `Migrate(X)` come after a `TakeSnapshot(X)` in the
+  same stage, and while X is stopped.
+- Every path in an action is below one of the six roots.
+- Only `SwitchRelease`, `ReplaceUnits`, `WriteNginxSnippet` and
+  `CreateServerBlock` change release links, unit files and nginx files, and
+  only within `activate`, `rollback` and `restore --relink`.
+- No `RemoveRelease` targets a release that an instance links as
+  `current-release`.
+
+What depends on the target's state is checked where that state is known:
+while planning, from the probe (the refusals of the commands), and while the
+script runs, by the commands themselves (`nginx -t`, `pip check`,
+`sha256sum -c`, `pg_restore --exit-on-error`, `manage check`, `set -e`).
+
+### 4.6 Dry run
+
+| Mode               | Probe             | Plan                                                             |
+|--------------------|-------------------|------------------------------------------------------------------|
+| real               | run on the target | build, upload, script saved, copied to the target, run           |
+| `--dry-run`        | run on the target | build runs; summary and uploads printed; nothing uploaded or run |
+| `--dry-run=script` | run on the target | build runs; script and uploads printed; nothing uploaded or run  |
+
+With `--dry-run`, a stage whose probe needs the result of an earlier stage
+(e.g. `activate` in `update` before the release is installed) is printed as
+"planned after stage <n>". `manage -- <args>` is printed instead of run.
+
+## 5 Reference
+
+### 5.1 Commands
+
+Commands are run as `sepideploy [global options] <command> [--instance X] [options]`
+or `python -m sepideploy …`. `--instance` defaults to `instance_name`. Global
+options are `--dry-run[=script]` (4.6) and `--yes` (4.4).
+
+| Command                                                             | Effect                                                                 | See |
+|---------------------------------------------------------------------|------------------------------------------------------------------------|-----|
+| `prepare`                                                           | directories and permissions                                            | 3.1 |
+| `install [--ref <git ref>] [--overwrite] [--extra-pip-args <args>]` | builds and installs a release                                          | 3.2 |
+| `activate --release R`                                              | switches the instance to R, with snapshot and migrations               | 3.3 |
+| `rollback [--to <ts>] [--restore]`                                  | switches back to a previous release, optionally restoring its snapshot | 3.4 |
+| `snapshot [--label L] [--stop]`                                     | takes a snapshot                                                       | 3.5 |
+| `snapshots`                                                         | lists snapshots: id, release, age, size                                | 3.5 |
+| `restore S [--from Y] [--relink]`                                   | restores snapshot S (of Y, default the instance)                       | 3.5 |
+| `download-snapshot S`, `upload-snapshot F`                          | moves snapshots between server and developer's machine                 | 3.5 |
+| `cleanup`                                                           | deletes old releases, snapshots, `incoming/` leftovers                 | 3.6 |
+| `update`                                                            | `prepare` + `install` + `activate` + `cleanup`                         | 3.7 |
+| `restart`                                                           | restarts the instance's main service                                   |     |
+| `manage -- <args>`                                                  | runs `<app_name>-manage` of the current release against the instance   | 2.7 |
+| `status`                                                            | releases; per instance links, units and their state                    |     |
+
+Only these commands are offered; the steps inside them, such as switching a
+release or loading a database, are not, because on their own they would break
+the invariants of 4.5.
+
+### 5.2 Stages per command
+
+| Command                       | Probe                                                  | Scripts                                         |
+|-------------------------------|--------------------------------------------------------|-------------------------------------------------|
+| `prepare`, `restart`          | none                                                   | 1                                               |
+| `install`                     | Python version and platform, releases                  | build, upload, then 1                           |
+| `activate`                    | links, units, `manage` of R, databases, nginx files    | 1                                               |
+| `rollback`                    | links, releases, units; `--restore`: as `restore`      | 1 (`--ref`: install stage first)                |
+| `snapshot`                    | databases, previous snapshot; `--stop`: units          | 1                                               |
+| `restore`                     | `SNAPSHOT`, databases, releases, units, `post_restore` | 1                                               |
+| `cleanup`                     | releases, links, snapshots, `incoming/`                | 1                                               |
+| `status`, `snapshots`         | everything shown                                       | none                                            |
+| `upload-snapshot`             | snapshot ids                                           | upload, then 1                                  |
+| `update`                      | as `install`; then as `activate`; then as `cleanup`    | 3: `prepare` + `install`; `activate`; `cleanup` |
+| `manage`, `download-snapshot` | none                                                   | none (4.2)                                      |
+
+The probe items read: "releases" the `RELEASE` files; "units" `is-enabled` and
+`is-active`; "databases" the `databases` file, owner roles, extensions, sizes
+and free space; "`manage` of R" `shell -c` (for `DATABASES`), `check` and
+`migrate --plan`; "`post_restore`" `manage help --commands`.
+
+### 5.3 Configuration
+
+The configuration lives in `[tool.sepideploy]` in the app's `pyproject.toml`.
+`sepideploy.local.toml` (git-ignored) overrides it key by key, for
+machine-specific values such as `install_host`.
+
+| Key                       | Default                            | Meaning                                       |
+|---------------------------|------------------------------------|-----------------------------------------------|
+| `app_name`                | `[project] name`                   |                                               |
+| `install_host`            | none                               | the target: an ssh host, or `local` (4.1)     |
+| `instance_name`           | `app_name`                         | default for `--instance`                      |
+| `nginx_server_name`       | `instance_name`                    | `server_name` of a new server block (2.5)     |
+| `lib_root` … `nginx_root` | see 2.1                            | the six roots                                 |
+| `var_dirs`                | `["db", "media"]`                  | var data directories                          |
+| `user`                    | `www-data`                         | owner of var data, group of config; as units  |
+| `manage_env`              | `{"DJANGO_CONFIGURATION": "Prod"}` | environment of `manage`                       |
+| `keep_releases`           | `3`                                | see 3.6                                       |
+| `keep_snapshots`          | `10`                               | automatic snapshots kept per instance         |
+| `protected_instances`     | `[]`                               | instances that refuse destructive plans (4.4) |
+| `extra_pip_args`          | `[]`                               | appended to every pip call                    |
+| `https_proxy`, `no_proxy` | none                               | written to the instance's `environment`       |
+
+### 5.4 Files
+
+These files are JSON, except `units`; `SHA256SUMS` is in the format of `sha256sum`.
+
+| File        | Where                      | Fields                                                                |
+|-------------|----------------------------|-----------------------------------------------------------------------|
+| `RELEASE`   | `releases/<id>/`           | id, type, commit sha, tag, app version, Python version, install time  |
+| `BUILD`     | `dist/releases/<id>/`      | id, sha, app version                                                  |
+| `databases` | `<var_root>/<instance>/`   | per alias: engine, name and owner role (PostgreSQL) or path (SQLite)  |
+| `units`     | `<var_root>/<instance>/`   | unit names, one per line (plain text, not JSON)                       |
+| `SNAPSHOT`  | `snapshots/<snapshot id>/` | instance, release id, label, time, per alias: name, owner, extensions |
+
+### 5.5 App contract
+
+An app's repository provides the following. Paths are relative to the
+repository root.
+
+| Path                        | Required    | Content                                                                    |
+|-----------------------------|-------------|----------------------------------------------------------------------------|
+| `pyproject.toml`            | yes         | builds a wheel named `<app_name>`; `[tool.sepideploy]` (5.3)               |
+| `requirements.txt`          | yes         | all dependencies, compiled and pinned (e.g. with `pip-compile`), committed |
+| `<app_name>@.service`       | yes         | the main service (see below)                                               |
+| `<app_name>-<job>@.service` | no          | jobs, e.g. periodic management commands                                    |
+| `<app_name>-<job>@.timer`   | no          | timers for the jobs                                                        |
+| `nginx.conf`                | web apps    | the nginx snippet (2.5)                                                    |
+| `<app_name>/manage.py`      | Django apps | makes `build` run `collectstatic`                                          |
+
+The wheel provides:
+
+- the package `<app_name>_static` with the static files, including
+  `maintenance.html` (2.5): `STATIC_ROOT` points into the source tree at
+  build time;
+- for Django apps, the console script `<app_name>-manage`, which runs
+  management commands with the app's settings bootstrapped;
+- its server, e.g. `gunicorn` as a dependency in `requirements.txt`;
+- its version derived from git, e.g. with setuptools-scm.
+
+The main service unit serves on the socket `/run/%i/%i.sock`
+(`RuntimeDirectory=%i`), which the snippet proxies to. It runs as `user` with
+`DJANGO_INSTANCE=%i` and the same variables as `manage_env`, written into the
+unit file (units are not rendered, 2.4), and starts the server through
+`current-release` (2.3).
+
+The app's settings, given `DJANGO_INSTANCE`, read the instance's configuration
+from `<etc_root>/<instance>/.env`, keep all var data in the `var_dirs` below
+`<var_root>/<instance>/` (e.g. `MEDIA_ROOT` in `media/`), and use only local
+PostgreSQL databases (2.7). Optionally, a Django app defines the management
+command `post_restore` (2.7).
+
+`dist/` and `sepideploy.local.toml` must be git-ignored. sepideploy itself is
+a development dependency of the app (7.1).
+
+## 6 Requirements and limits
+
+### 6.1 Requirements
+
+- The developer's machine needs Python 3.11 or later, git and rsync, and ssh
+  unless `install_host` is `local`.
+- The server needs bash, coreutils, rsync, sudo, systemd, nginx (if the app
+  has a site), PostgreSQL 13 or later with its client tools, and `python3`
+  with `venv`. It needs no network access for installs.
+- The user sepideploy runs as on the target must have passwordless `sudo`
+  there.
+- PostgreSQL must be local and reachable as `postgres` via `sudo`. The admin
+  creates the databases and owner roles.
+
+### 6.2 Constraints
+
+- `activate` and `restore` stop the instance; there is no zero-downtime
+  switch. `install` runs while the instance keeps serving; the downtime of
+  `activate` consists of the snapshot, the migrations and the start, and
+  nginx shows the maintenance page meanwhile (see 2.5).
+- Concurrent runs against the same app on one host are not supported, and
+  nothing prevents them.
+- Instance names must be unique on a host across all apps that share
+  `var_root`, `etc_root` and `nginx_root`.
+
+### 6.3 Out of scope
+
+- Versioning the configuration together with releases.
+- Databases other than local PostgreSQL; SQLite only as a file in `var_dirs`.
+- Several instances sharing one database.
+- Filesystem-level snapshots (btrfs, ZFS, LVM).
+- Ephemeral per-branch instances.
+- Restoring snapshots into a local development setup.
+- Off-host backups.
+- Obtaining TLS certificates; the admin runs certbot (2.5).
+- Locking.
+- Zero-downtime switches.
+- Caching of builds and uploads.
+
+## 7 Implementation
+
+### 7.1 Package
+
+- sepideploy is a Python package in its own repository and uses only the
+  standard library. It provides the console script `sepideploy` and can also
+  be run as `python -m sepideploy`.
+- An app installs it only in its local development environment, pinned by
+  tag: `sepideploy @ git+<remote>@v<version>` goes into a development
+  requirements file (e.g. `requirements-dev.in` → `requirements-dev.txt`),
+  never into the app's runtime dependencies, because `requirements.txt` ends
+  up on the server. To work on sepideploy itself, install it with
+  `pip install -e <checkout>`.
+- Everyone who deploys must be able to reach the git remote.
+
+### 7.2 Modules
+
+The package consists of the modules `config`, `actions`, `render` (scripts
+and summaries), `probe`, `operations` and `cli`. Each operation is one pure
+function (see 4.4), and all paths derive from the six roots.
+
+### 7.3 Tests
+
+- Each operation is tested by feeding it a configuration and probe output and
+  asserting on the resulting actions, e.g. that a timer new to the instance
+  is not in `ReplaceUnits.enable`.
+- Each action type's render function is tested against the expected bash
+  lines.
+- The invariants of 4.5 are asserted on the actions of every scenario.
+- Whole commands run end-to-end against a disposable target: a VM or a
+  container with systemd, nginx and PostgreSQL, reached over ssh or, from
+  inside it, with `install_host = "local"`.
+
+## 8 Open questions
+
+- `install --ref` runs `collectstatic` in the local `venv/`, which may not
+  match the ref's `requirements.txt`. One option is a temporary local venv
+  built from the ref's `requirements.txt`.
+- `collectstatic` writes into the working tree. The dirty check covers its
+  output only if that output is tracked or git-ignored.
+- If ssh disconnects during a script, the script is killed and its `trap`
+  does not run. One option is to run the stored script with
+  `systemd-run --wait`.
+- Further release types: a Guix profile, or a venv with its own Python, so
+  that releases survive a new Python version of the distribution.
+- Letting the server download dependencies itself, for compiled packages that
+  cannot be built locally for the server's platform.
+- Obtaining certificates automatically with certbot on an instance's first
+  activation, if its names resolve to the target.

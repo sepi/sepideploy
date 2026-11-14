@@ -1,0 +1,473 @@
+"""Tests: operations → actions, rendering, probe parsing, release ids.
+
+Nothing here contacts a server or runs a rendered script; `bash -n` only
+parses the scripts.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from sepideploy import actions as A
+from sepideploy import operations as O
+from sepideploy import probe as P
+from sepideploy import render
+from sepideploy.build import (BuildError, ReleaseId, check_nginx, compose_id, manylinux_platforms,
+                              split_requirements, unit_templates, Build)
+from sepideploy.config import Config, ConfigError, load
+
+APP = "myapp"
+X = "staging.example.org"
+TS = "20261114T100000Z"
+
+
+def config(**kw) -> Config:
+    return Config(app_name=APP, install_host="local", **kw)
+
+
+C = config()
+UNITS = [f"{APP}@.service", f"{APP}-send_mail@.service", f"{APP}-send_mail@.timer",
+         f"{APP}-sync@.service", f"{APP}-sync@.timer"]
+NGINX = "location / { proxy_pass http://unix:/run/@instance@/@instance@.sock; }\n"
+DATABASES_OUT = json.dumps({"default": {"ENGINE": "django.contrib.gis.db.backends.postgis",
+                                        "NAME": "myapp_staging", "USER": "myapp_staging", "HOST": ""}})
+
+
+def b64(s: str) -> str:
+    return base64.b64encode(s.encode()).decode()
+
+
+def probe_output(*, current=None, previous=None, units_file=None, unit_states=None,
+                 databases=None, snapshots=None, releases=("v1-py311", "v2-py311"),
+                 server_block=False, snippet=False, include=False, manage=True,
+                 migrate_plan="Planned operations:\nalerts.0012_x\n    Add field\n") -> str:
+    lines = ["python\t3 11 x86_64 2.36"]
+    for r in releases:
+        rec = json.dumps({"id": r, "sha": "a" * 40, "installed": f"2026111{len(r) % 9}T000000Z"})
+        lines.append(f"release\t{r}\t{b64(rec)}")
+        lines += [f"release.unit\t{r}\t{u}" for u in UNITS]
+        lines.append(f"release.nginx\t{r}\t{b64(NGINX)}")
+        lines.append(f"release.manage\t{r}")
+    lines.append(f"instance\t{X}")
+    if current:
+        lines.append(f"instance.current\t{X}\t{C.release_dir(current)}")
+    for ts, r in (previous or {}).items():
+        lines.append(f"instance.previous\t{X}\t{ts}\t{C.release_dir(r)}")
+    if units_file is not None:
+        lines.append(f"instance.units\t{X}\t{b64(chr(10).join(units_file))}")
+    if databases is not None:
+        lines.append(f"instance.databases\t{X}\t{b64(json.dumps(databases))}")
+    for name, (enabled, active) in (unit_states or {}).items():
+        lines.append(f"unit\t{name}\t{enabled}\t{active}")
+    for flag, on in (("server_block", server_block), ("snippet", snippet), ("include", include)):
+        if on:
+            lines.append(f"nginx.{flag}\t{X}")
+    if manage:
+        lines += [f"manage\tdatabases\t0\t{b64('some warning' + chr(10) + DATABASES_OUT)}",
+                  f"manage\tcheck\t0\t{b64('System check identified no issues')}",
+                  f"manage\tmigrate_plan\t0\t{b64(migrate_plan)}",
+                  f"manage\tcommands\t0\t{b64('check' + chr(10) + 'post_restore')}"]
+    lines += ["pg.db\tmyapp_staging\t1000000", "pg.role\tmyapp_staging", "pg.extension\tmyapp_staging\tpostgis",
+              "size.du\t500000", f"size.df\t{C.var_root}\t99999999999"]
+    for sid, rec in (snapshots or {}).items():
+        lines.append(f"snapshot\t{X}\t{sid}\t1500000\t{b64(json.dumps(rec))}")
+    return "\n".join(lines) + "\n"
+
+
+QUERIES = [P.Python(), *O.probe_instance(C, X, "v2-py311"), P.AllUnitStates()]
+
+
+def state(**kw) -> P.State:
+    return P.parse(probe_output(**kw), QUERIES, C)
+
+
+def u(t: str) -> str:
+    return A.instance_unit(t, X)
+
+
+MAIN = u(f"{APP}@.service")
+MAIL_TIMER = u(f"{APP}-send_mail@.timer")
+SYNC_TIMER = u(f"{APP}-sync@.timer")
+PG_DB = {"alias": "default", "engine": "postgresql", "name": "myapp_staging", "owner": "myapp_staging"}
+
+
+def of(plan, cls):
+    return [a for a in plan.actions if isinstance(a, cls)]
+
+
+def bash_syntax_ok(text: str) -> bool:
+    return subprocess.run(["bash", "-n"], input=text, text=True, capture_output=True).returncode == 0
+
+
+class ReleaseIdTest(unittest.TestCase):
+    def test_tagged(self):
+        self.assertEqual(compose_id("v0.2.0-0-gabc", "abc", "311", False)[0], "v0.2.0-py311")
+
+    def test_after_tag(self):
+        self.assertEqual(compose_id("v0.2.0-3-g123456789abc", "123456789abc", "311", False)[0],
+                         "v0.2.0+g123456789abc-py311")
+
+    def test_no_tag_dirty(self):
+        self.assertEqual(compose_id(None, "123456789abc", "312", True)[0], "g123456789abc-py312.dirty")
+
+    def test_slash_refused(self):
+        with self.assertRaises(BuildError):
+            compose_id("release/1-0-gabc", "abc", "311", False)
+
+
+class BuildHelpersTest(unittest.TestCase):
+    def test_requirements_split(self):
+        index, direct = split_requirements(
+            "django==5.0 \\\n    # via -r requirements.in\n"
+            "mnhn-client @ git+https://example.org/x.git@abc\n-e .\n")
+        self.assertEqual(index, ["django==5.0"])
+        self.assertEqual(direct, ["mnhn-client @ git+https://example.org/x.git@abc"])
+
+    def test_platforms(self):
+        plats = manylinux_platforms("x86_64", "2.36")
+        self.assertEqual(plats[0], "manylinux_2_36_x86_64")
+        self.assertIn("manylinux_2_17_x86_64", plats)
+        self.assertIn("manylinux2014_x86_64", plats)
+
+    def test_nginx_placeholders(self):
+        check_nginx(NGINX)
+        with self.assertRaises(BuildError):
+            check_nginx("server_name @server_name@;")
+
+    def test_unit_templates(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n in UNITS:
+                (Path(d) / n).write_text("")
+            self.assertEqual(sorted(unit_templates(C, Path(d))), sorted(UNITS))
+            (Path(d) / "other@.service").write_text("")
+            with self.assertRaises(BuildError):
+                unit_templates(C, Path(d))
+
+
+class ConfigTest(unittest.TestCase):
+    def test_load_and_override(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "pyproject.toml").write_text(
+                '[project]\nname = "myapp"\n[tool.sepideploy]\ninstance_name = "prod.example.org"\n'
+                'var_dirs = ["media"]\n')
+            Path(d, "sepideploy.local.toml").write_text('install_host = "srv"\n')
+            c = load(d)
+            self.assertEqual((c.app_name, c.instance_name, c.nginx_server_name, c.install_host, c.var_dirs),
+                             ("myapp", "prod.example.org", "prod.example.org", "srv", ("media",)))
+
+    def test_unknown_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "pyproject.toml").write_text('[project]\nname = "a"\n[tool.sepideploy]\nbogus = 1\n')
+            with self.assertRaises(ConfigError):
+                load(d)
+
+
+class ProbeTest(unittest.TestCase):
+    def test_parse(self):
+        st = state(current="v1-py311", previous={"20261101T000000Z": "v0-py311"},
+                   units_file=[MAIN], unit_states={MAIN: ("enabled", "active")})
+        self.assertEqual(st.python_version, "3.11")
+        self.assertEqual(st.instance(X).current, "v1-py311")
+        self.assertEqual(st.instance(X).previous, {"20261101T000000Z": "v0-py311"})
+        self.assertEqual(st.unit(MAIN).active, "active")
+        self.assertEqual(sorted(st.release_units["v2-py311"]), sorted(UNITS))
+        self.assertIn("v2-py311", st.release_manage)
+        self.assertEqual(st.extensions["myapp_staging"], ["postgis"])
+
+    def all_queries(self):
+        return (O.probe_instance(C, X, "v2-py311") + O.probe_instance(C, X, None)
+                + O.probe_install(C) + O.probe_cleanup(C, [X]) + [P.UnitStates(X)])
+
+    def test_probe_scripts_parse_as_bash(self):
+        text = render.probe(self.all_queries(), C)
+        self.assertTrue(bash_syntax_ok(text), text)
+
+    def test_probes_are_read_only(self):
+        """Every command word in a probe is on the allowlist (4.3)."""
+        allowed = {"printf", "python3", "cat", "basename", "dirname", "readlink", "sort", "find", "du",
+                   "df", "tail", "cut", "base64", "grep", "systemctl", "psql", "command", "true",
+                   "sudo", "env", "for", "do", "done", "if", "then", "else", "fi", "while", "read",
+                   "case", "esac", "[", "{", "}", "continue", "out=$(sudo", "t=$(readlink",
+                   "id=$(basename"}
+        manage_bin = C.manage_bin("")
+        text = render.probe(self.all_queries(), C)
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or line.startswith("d=") or line.startswith("x=") \
+                    or line.startswith("out=") or line.startswith("t=$(readlink"):
+                continue
+            first = line.split()[0]
+            self.assertIn(first, allowed, line)
+        for verb in (" rm ", " mv ", " ln ", " install ", " chmod ", " chown ", " tee ", "migrate --no-input"):
+            self.assertNotIn(verb, text)
+        # output redirections only to /dev/null (quoted SQL like "<>" is no redirection)
+        unquoted = re.sub(r"'[^']*'", "''", text)
+        self.assertEqual(re.findall(r"(?<![0-9&<])>(?!/dev/null|&2)", unquoted), [])
+        for q in self.all_queries():
+            if isinstance(q, P.Manage):
+                self.assertTrue(q.args[:2] in {("shell", "-c")} or q.args in P.Manage.READ_ONLY, q.args)
+
+    def test_file_queries_run_against_a_tree(self):
+        """Queries that only read files really run, against a temporary directory."""
+        with tempfile.TemporaryDirectory() as d:
+            c = config(lib_root=f"{d}/lib", var_root=f"{d}/var")
+            rel = Path(c.release_dir("v2-py311"))
+            (rel / "units").mkdir(parents=True)
+            (rel / "units" / UNITS[0]).write_text("")
+            (rel / "RELEASE").write_text(json.dumps({"id": "v2-py311", "sha": "x"}))
+            (rel / "nginx.conf").write_text(NGINX)
+            Path(c.release_dir("broken")).mkdir()
+            inst = Path(c.instance_dir(X))
+            inst.mkdir(parents=True)
+            (inst / "current-release").symlink_to(rel)
+            (inst / "previous-release-20261101T000000Z").symlink_to(c.release_dir("v1-py311"))
+            (inst / "units").write_text(MAIN + "\n")
+            (inst / "databases").write_text(json.dumps([PG_DB]))
+            Path(c.incoming_dir("v3-py311")).mkdir(parents=True)
+            queries = [P.Releases(), P.Instances(), P.AnyDatabases(), P.Incoming()]
+            out = subprocess.run(["bash", "-s"], input=render.probe(queries, c), text=True,
+                                 capture_output=True, cwd=d).stdout
+            st = P.parse(out, queries, c)
+            self.assertEqual(st.releases["v2-py311"]["sha"], "x")
+            self.assertIsNone(st.releases["broken"])
+            self.assertEqual(st.release_units["v2-py311"], [UNITS[0]])
+            self.assertEqual(st.release_nginx["v2-py311"], NGINX)
+            i = st.instance(X)
+            self.assertEqual((i.current, i.previous, i.units), ("v2-py311", {"20261101T000000Z": "v1-py311"}, [MAIN]))
+            self.assertEqual(i.databases, [PG_DB])
+            self.assertEqual(st.any_databases[X], [PG_DB])
+            self.assertEqual(st.incoming, [c.incoming_dir("v3-py311")])
+
+
+class ActivateTest(unittest.TestCase):
+    def test_first_activation(self):
+        plan = O.activate(C, state(), X, "v2-py311", ts=TS)
+        kinds = [type(a).__name__ for a in plan.actions]
+        self.assertEqual(kinds, ["TestNginxSnippet", "WriteDatabases", "TakeSnapshot", "Migrate",
+                                 "SwitchRelease", "ReplaceUnits", "WriteNginxSnippet", "StartInstance"])
+        units = of(plan, A.ReplaceUnits)[0]
+        self.assertEqual(units.enable, (MAIN,))                     # timers stay off
+        self.assertIsNone(of(plan, A.SwitchRelease)[0].from_)
+        self.assertTrue(of(plan, A.WriteNginxSnippet)[0].create_server_block)
+        self.assertTrue(any("timer not enabled" in n and MAIL_TIMER in n for n in plan.notes))
+        self.assertEqual(of(plan, A.StartInstance)[0].units, (MAIN,))
+        self.assertEqual(of(plan, A.Migrate)[0].pending, ("alerts.0012_x",))
+        self.assertEqual(O.invariant_violations(C, plan), [])
+
+    def test_second_activation_keeps_admin_choices(self):
+        units = [u(t) for t in UNITS]
+        st = state(current="v1-py311", units_file=units, databases=[PG_DB],
+                   server_block=True, snippet=True, include=True,
+                   unit_states={MAIN: ("enabled", "active"), MAIL_TIMER: ("disabled", "inactive"),
+                                SYNC_TIMER: ("enabled", "active")},
+                   snapshots={"20261101T000000Z-pre-v1-py311": {"release": "v0-py311", "databases": []}})
+        plan = O.activate(C, st, X, "v2-py311", ts=TS)
+        stop = of(plan, A.StopInstance)[0]
+        self.assertEqual(set(stop.units), {MAIN, SYNC_TIMER})
+        rep = of(plan, A.ReplaceUnits)[0]
+        self.assertEqual(set(rep.enable), {MAIN, SYNC_TIMER})
+        self.assertNotIn(MAIL_TIMER, rep.enable)
+        self.assertEqual(of(plan, A.StartInstance)[0].units, (MAIN, SYNC_TIMER))
+        snap = of(plan, A.TakeSnapshot)[0]
+        self.assertEqual(snap.id, f"{TS}-pre-v2-py311")
+        self.assertEqual(snap.link_dest, "20261101T000000Z-pre-v1-py311")
+        self.assertEqual(of(plan, A.SwitchRelease)[0].from_, "v1-py311")
+        self.assertFalse(of(plan, A.WriteNginxSnippet)[0].create_server_block)
+        self.assertTrue(any(n.startswith("downtime") for n in plan.notes))
+        self.assertEqual(O.invariant_violations(C, plan), [])
+
+    def test_masked_unit_is_not_touched(self):
+        st = state(current="v1-py311", units_file=[MAIN, MAIL_TIMER],
+                   unit_states={MAIN: ("enabled", "active"), MAIL_TIMER: ("masked", "inactive")})
+        rep = of(O.activate(C, st, X, "v2-py311", ts=TS), A.ReplaceUnits)[0]
+        self.assertNotIn(MAIL_TIMER, rep.disable)
+        self.assertNotIn(MAIL_TIMER, rep.enable)
+
+    def test_already_current(self):
+        plan = O.activate(C, state(current="v2-py311"), X, "v2-py311", ts=TS)
+        self.assertEqual(plan.actions, [])
+
+    def test_refusals(self):
+        with self.assertRaises(O.Refused):
+            O.activate(C, state(), X, "v9-py311", ts=TS)
+        st = state()
+        st.roles.clear()
+        with self.assertRaisesRegex(O.Refused, "owner role"):
+            O.activate(C, st, X, "v2-py311", ts=TS)
+        st = state()
+        st.any_databases["other.example.org"] = [PG_DB]
+        with self.assertRaisesRegex(O.Refused, "used by instance"):
+            O.activate(C, st, X, "v2-py311", ts=TS)
+        st = state()
+        st.manage["check"] = (1, "SystemCheckError")
+        with self.assertRaisesRegex(O.Refused, "check failed"):
+            O.activate(C, st, X, "v2-py311", ts=TS)
+
+    def test_render(self):
+        units = [u(t) for t in UNITS]
+        st = state(current="v1-py311", units_file=units, databases=[PG_DB], server_block=True,
+                   snippet=True, include=True, unit_states={MAIN: ("enabled", "active")})
+        plan = O.activate(C, st, X, "v2-py311", ts=TS)
+        text = render.script(["test"], plan.actions, C)
+        self.assertTrue(bash_syntax_ok(text), text)
+        self.assertIn("set -euo pipefail", text)
+        self.assertIn("command -v pg_dump", text)                   # preflight
+        self.assertIn(f"trap 'sudo systemctl start {MAIN}' EXIT", text)
+        self.assertIn("trap - EXIT", text)
+        self.assertIn("sudo -u postgres pg_dump -Fc myapp_staging", text)
+        self.assertIn("migrate --no-input", text)
+        self.assertLess(text.index("pg_dump -Fc"), text.index("migrate --no-input"))
+        self.assertLess(text.index(f"systemctl stop {MAIN}"), text.index("pg_dump -Fc"))
+        self.assertIn(f"ln -s {C.release_dir('v2-py311')} {C.instance_dir(X)}/current-release.new", text)
+        self.assertIn(f"proxy_pass http://unix:/run/{X}/{X}.sock;", text)
+
+
+class InstallTest(unittest.TestCase):
+    def build(self):
+        rid = ReleaseId("v2-py311", "b" * 40, "v2", False)
+        return Build(rid, Path("/tmp/dist/releases/v2-py311"), ("myapp-2-py3-none-any.whl", "django-5.whl"),
+                     "2", 1000, True, tuple(UNITS))
+
+    def test_already_installed(self):
+        st = state(releases=("v2-py311",))
+        st.releases["v2-py311"]["sha"] = "b" * 40
+        plan = O.install(C, st, None, overwrite=False, release_id="v2-py311", sha="b" * 40, dirty=False)
+        self.assertEqual(plan.actions, [])
+
+    def test_new_release(self):
+        st = state(releases=("v1-py311",))
+        plan = O.install(C, st, self.build(), overwrite=False, release_id="v2-py311", sha="b" * 40, dirty=False)
+        create = of(plan, A.CreateRelease)[0]
+        self.assertFalse(create.destructive)
+        self.assertEqual(plan.uploads, [("/tmp/dist/releases/v2-py311", C.incoming_dir("v2-py311"))])
+        text = render.script(["t"], plan.actions, C)
+        self.assertTrue(bash_syntax_ok(text))
+        self.assertIn("--no-index --no-deps", text)
+        self.assertIn(f"lib/python3.11/site-packages/{APP}_static", text)
+
+    def test_other_sha_needs_overwrite(self):
+        st = state(releases=("v2-py311",), current="v2-py311", units_file=[MAIN],
+                   unit_states={MAIN: ("enabled", "active")})
+        with self.assertRaises(O.Refused):
+            O.install(C, st, self.build(), overwrite=False, release_id="v2-py311", sha="b" * 40, dirty=False)
+        plan = O.install(C, st, self.build(), overwrite=True, release_id="v2-py311", sha="b" * 40, dirty=False)
+        self.assertTrue(plan.destructive)
+        self.assertEqual(of(plan, A.StopInstance)[0].units, (MAIN,))   # the running instance is stopped
+        self.assertEqual([type(a).__name__ for a in plan.actions], ["StopInstance", "CreateRelease", "StartInstance"])
+        text = render.script(["t"], plan.actions, C)
+        self.assertIn(".old", text)
+        self.assertTrue(bash_syntax_ok(text))
+
+
+class RollbackRestoreTest(unittest.TestCase):
+    def test_rollback(self):
+        st = state(current="v2-py311", previous={"20261113T000000Z": "v1-py311"}, units_file=[MAIN],
+                   unit_states={MAIN: ("enabled", "active")})
+        plan = O.rollback(C, st, X, ts=TS)
+        self.assertEqual(of(plan, A.SwitchRelease)[0].to, "v1-py311")
+        self.assertEqual(O.invariant_violations(C, plan), [])
+
+    def test_rollback_restore(self):
+        sid = "20261113T000000Z-pre-v2-py311"
+        st = state(current="v2-py311", previous={"20261113T000000Z": "v1-py311"}, units_file=[MAIN],
+                   databases=[PG_DB], unit_states={MAIN: ("enabled", "active")},
+                   snapshots={sid: {"release": "v1-py311",
+                                    "databases": [{**PG_DB, "extensions": ["postgis"]}]}})
+        plan = O.rollback(C, st, X, with_restore=True, ts=TS)
+        self.assertTrue(plan.destructive)
+        kinds = [type(a).__name__ for a in plan.actions]
+        self.assertEqual(kinds[:3], ["StopInstance", "TakeSnapshot", "RestoreSnapshot"])
+        self.assertIn("SwitchRelease", kinds)
+        self.assertEqual(O.invariant_violations(C, plan), [])
+        text = render.script(["t"], plan.actions, C)
+        self.assertTrue(bash_syntax_ok(text))
+        self.assertIn("pg_restore --no-owner --no-privileges --role=myapp_staging", text)
+        self.assertIn('CREATE EXTENSION IF NOT EXISTS "postgis"', text)
+
+    def test_restore_needs_alias(self):
+        sid = "20261113T000000Z-manual"
+        st = state(current="v2-py311", databases=[],
+                   snapshots={sid: {"release": "v2-py311", "databases": [PG_DB]}})
+        with self.assertRaisesRegex(O.Refused, "no database for alias"):
+            O.restore(C, st, X, sid, ts=TS)
+
+    def test_snapshot_sqlite_needs_stop(self):
+        st = state(databases=[{"alias": "default", "engine": "sqlite", "path": "/x/db.sqlite3"}])
+        with self.assertRaises(O.Refused):
+            O.snapshot(C, st, X, ts=TS)
+        self.assertEqual(O.invariant_violations(C, O.snapshot(C, st, X, stop=True, ts=TS)), [])
+
+
+class CleanupTest(unittest.TestCase):
+    def test_keeps_linked_and_newest(self):
+        st = P.State()
+        for i, r in enumerate(["r1", "r2", "r3", "r4", "r5"]):
+            st.releases[r] = {"installed": f"2026010{i}T000000Z"}
+        st.releases["broken"] = None
+        st.instance(X).current = "r1"
+        for i in range(12):
+            st.instance(X).snapshots[f"2026010{i:02d}T000000Z-pre-x"] = P.Snapshot("", 0, None)
+        st.instance(X).snapshots["20260101T000000Z-manual"] = P.Snapshot("", 0, None)
+        plan = O.cleanup(C, st)
+        removed = {a.release for a in of(plan, A.RemoveRelease)}
+        self.assertEqual(removed, {"r2", "broken"})
+        snaps = {a.id for a in of(plan, A.RemoveSnapshot)}
+        self.assertEqual(len(snaps), 2)
+        self.assertNotIn("20260101T000000Z-manual", snaps)
+
+
+class StageTimestampTest(unittest.TestCase):
+    def test_one_timestamp_per_stage(self):
+        """Script name, snapshot id and previous-release link share the stage's timestamp."""
+        from sepideploy import cli
+        seen = {}
+
+        def plan(st, built, ts):
+            seen["plan"] = ts
+            return O.activate(C, st, X, "v2-py311", ts=ts)
+
+        class FakeTransport:
+            def probe(self, text):
+                return probe_output(current="v1-py311", units_file=[MAIN],
+                                    unit_states={MAIN: ("enabled", "active")})
+
+            def upload_command(self, src, dst):
+                raise AssertionError("no uploads expected")
+
+        ctx = cli.Context(C, FakeTransport(), dry_run="summary", yes=True)
+        stage = cli.Stage("activate", X, QUERIES, plan)
+        result = cli.run_stage(ctx, stage)          # dry run: nothing is uploaded or run
+        ts = seen["plan"]
+        self.assertTrue(cli.script_name(stage, ts).startswith(ts))
+        self.assertEqual(of(result, A.TakeSnapshot)[0].id, f"{ts}-pre-v2-py311")
+        self.assertEqual(of(result, A.SwitchRelease)[0].timestamp, ts)
+
+
+class RenderTest(unittest.TestCase):
+    def test_sh(self):
+        self.assertEqual(render.sh(["ls", "a b"]), "sudo ls 'a b'")
+        self.assertEqual(render.sh(["x"], user=None), "x")
+        self.assertEqual(render.sh(["x"], user="www-data", env={"A": "1"}), "sudo -u www-data env A=1 x")
+
+    def test_write_file_heredoc(self):
+        lines = render.write_file("/etc/x", "a $HOME `b`\nSEPIDEPLOY_EOF\n")
+        text = "\n".join(lines)
+        self.assertIn("<<'SEPIDEPLOY_EOF_'", text)
+        self.assertTrue(bash_syntax_ok(text))
+
+    def test_trap_stack(self):
+        acts = [A.StopInstance(X, (MAIN,)), A.SwitchRelease(X, "a", "b", TS), A.StartInstance(X, (MAIN,))]
+        text = render.script([], acts, C)
+        self.assertLess(text.index("trap 'sudo systemctl start"), text.index("SwitchRelease"))
+        between = text[text.index("SwitchRelease"):text.index("# StartInstance")]
+        self.assertIn("trap - EXIT", between)             # cleared before the planned start
+
+
+if __name__ == "__main__":
+    unittest.main()
