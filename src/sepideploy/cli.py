@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import os
 import shlex
 import sys
 import tarfile
@@ -45,7 +46,7 @@ class Stage:
     build: Callable[[P.State, Report], Build | None] | None = None
     number: int | None = None
     release: str | None = None      # the release the stage switches to, for the title and facts
-    facts: tuple[str, ...] = ()     # the areas of facts its plan rests on (FOUND)
+    facts: tuple[str, ...] = ()     # the areas of facts its plan rests on (PROBE RESULTS)
     chapter: str | None = None      # e.g. "1/3 install" in update (4.7)
 
 
@@ -101,7 +102,7 @@ def probe(ctx: Context, queries: list[P.Query]) -> P.State:
 def stage_title(ctx: Context, stage: Stage) -> str:
     target = f" → {stage.release}" if stage.release else ""
     chapter = f" ({stage.chapter})" if stage.chapter else ""
-    return f"{stage.command} {stage.instance}{target}{chapter} on {ctx.transport.host}"
+    return f"{stage.command}: {stage.instance}{target}{chapter} on {ctx.transport.host}"
 
 
 def run_stage(ctx: Context, stage: Stage) -> A.Plan:
@@ -119,8 +120,10 @@ def run_stage(ctx: Context, stage: Stage) -> A.Plan:
 
 
 def stage_document(ctx: Context, stage: Stage, r: Report) -> A.Plan:
-    if ctx.show_script and stage.queries:     # before it runs: shown even if the target is unreachable
-        r.script("probe script", "— read-only, runs now", render.probe(stage.queries, ctx.config))
+    if stage.queries:                         # before it runs: shown even if the target is unreachable
+        r.probe(stage.queries)
+    if ctx.show_script and stage.queries:
+        r.script("probe script", "— runs now", render.probe(stage.queries, ctx.config))
     started = time.monotonic()
     state = probe(ctx, stage.queries) if stage.queries else P.State()
     n = len(stage.queries)
@@ -265,7 +268,7 @@ def cmd_update(ctx, x, args):
     rid = run_stage(ctx, install_stage(ctx, x, args, prepare=True, number=1, chapter="1/3 install")).release
     if ctx.dry_run:
         r = Report(ctx.style)
-        r.title(f"update {x} → {rid} (2/3 activate, 3/3 cleanup) on {ctx.transport.host}", True)
+        r.title(f"update: {x} → {rid} (2/3 activate, 3/3 cleanup) on {ctx.transport.host}", True)
         r.line("planned only after stage 1 has run: their probes need the installed release")
         return
     run_stage(ctx, Stage("update", x, O.probe_instance(c, x, rid),
@@ -424,4 +427,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except KeyboardInterrupt:
         return 130
+    except BrokenPipeError:             # output piped into e.g. `head`, which stopped reading
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 141
     return 0

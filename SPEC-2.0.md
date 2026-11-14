@@ -723,37 +723,42 @@ the report module prints during a stage.
 
 **Order.** Sections that have nothing to say are left out.
 
-1. **Title:** `◆ sepideploy v<version>`, then on a second line the mode
-   and what runs where, e.g.
-   `DRY RUN  activate staging.example.org → v2-py311 on server.example.org`.
-   In `update`, each stage is a chapter: `update … (1/3 install)`,
+1. **Title:** `◆ sepideploy v<version>`, a double rule, then the mode and
+   what runs where, e.g.
+   `[DRY RUN] activate: staging.example.org → v2-py311 on server.example.org`.
+   In `update`, each stage is a chapter: `update: … (1/3 install)`,
    `(2/3 activate)`, `(3/3 cleanup)`.
-2. **PROBE SCRIPT** (only with `--script`): the read-only probe, printed
-   before it runs, so it is shown even when the target cannot be reached.
-3. **FOUND:** the facts the plan rests on, one line per area (release, units,
+2. **PROBE:** what the probe reads, one line per query in plain words
+   (handwritten per query type, like the actions' summaries), printed
+   before it runs. Queries that run the app's code (`manage check`,
+   `migrate --plan`, …) are tagged `[runs app code]`.
+3. **PROBE SCRIPT** (only with `--script`): the probe as bash, so it is
+   shown even when the target cannot be reached. Each query's summary heads
+   its commands.
+4. **PROBE RESULTS:** the facts the plan rests on, one line per area (release, units,
    databases, snapshots, disk, nginx, django, …), and beneath them where and
    how long the probe ran. A fact that is not as it should be (a missing
    database owner, a failed `manage check`, a server block that does not
    include the snippet) is marked `!`.
-4. **BUILD** (only `install`): the local commands of the build, with their
+5. **BUILD** (only `install`): the local commands of the build, with their
    output.
-5. **PLAN:** one line per action, its details beneath it, the downtime window
+6. **PLAN:** one line per action, its details beneath it, the downtime window
    (`┌ │ └`, from stopping to starting the instance) and how long it lasts,
    then the uploads. A plan without actions says why there is nothing to do.
-6. **ATTENTION:** warnings (`▲ warning:`, something may be wrong), hints
+7. **ATTENTION:** warnings (`▲ warning:`, something may be wrong), hints
    (`→ hint:`, something you may want to do, such as enabling a timer) and
    notes (`• note:`, a consequence worth knowing, such as "only the code
    goes back").
-7. **SCRIPT** (only with `--script`): the script that the plan renders to,
+8. **SCRIPT** (only with `--script`): the script that the plan renders to,
    framed by rules like the probe, unindented so it can be copied.
-8. **CONFIRM** (only for plans with destructive actions): it names what the
+9. **CONFIRM** (only for plans with destructive actions): it names what the
    confirmation covers (the destructive actions and, with `--script`, the
    script shown above) and asks for the instance's name. A dry run says that
    a real run will ask; `--yes` and `protected_instances` say what they did.
-9. **RUN** (only a real run): the uploads, then the script's output, each line
+10. **RUN** (only a real run): the uploads, then the script's output, each line
    behind a gutter `│ `. The script echoes each action's summary before its
    commands, so the output reads like the plan.
-10. **RESULT:** `✔ DONE`, `✘ FAILED` (with the script's exit code and where it
+11. **RESULT:** `✔ DONE`, `✘ FAILED` (with the script's exit code and where it
    is stored; the undo steps have run), `✘ REFUSED` (a refusal while
    planning, with its reason; nothing ran) or, for a dry run, that nothing was
    uploaded or run.
@@ -773,7 +778,7 @@ the report module prints during a stage.
 | `→ hint:` (cyan)             | something you may want to do                                |
 | `│ ` (dim)                   | output of the script on the target                          |
 | `✔` / `✘` (green / red)      | the result                                                  |
-| `DRY RUN` (yellow), `LIVE` (red) | the run's mode, first on the title's second line        |
+| `[DRY RUN]` (yellow), `[LIVE]` (red) | the run's mode, first on the line below the title   |
 
 **Color.** sepideploy colors its output only when stdout is a terminal and
 `NO_COLOR` is not set; `--color=always|never` overrides this. Color never

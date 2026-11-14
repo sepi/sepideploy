@@ -68,7 +68,7 @@ def for_each(name: str, pattern: str, body: Iterable[str]) -> list[str]:
 def probe(queries: Sequence, config) -> str:
     lines = ["#!/bin/bash", "# sepideploy probe: read-only"]
     for q in queries:
-        lines.append(comment(q.describe()))
+        lines.append(comment(q.summary()))
         lines += q.render(config)
     return "\n".join(lines) + "\n"
 

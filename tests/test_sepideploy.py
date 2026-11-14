@@ -629,8 +629,9 @@ class CommandLineTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             cli.run_stage(ctx, cli.Stage("activate", X, QUERIES, lambda st, b, ts: O.activate(C, st, X, "v2-py311", ts=ts)))
         text = out.getvalue()
-        order = ["◆ sepideploy v", "\nDRY RUN  activate staging.example.org on fake\n═", "\nPROBE SCRIPT — read-only, runs now", "# sepideploy probe: read-only",
-                 "\nFOUND ─", "probed fake: ", "\nPLAN ─", "\nATTENTION ─", "\nSCRIPT ", "set -euo pipefail", "\n✔ DRY RUN — nothing"]
+        order = ["◆ sepideploy v", "═\n[DRY RUN] activate: staging.example.org on fake\n",
+                 "\nPROBE ─", "  • read python3's version and platform", "\nPROBE SCRIPT — runs now", "# sepideploy probe: read-only",
+                 "\nPROBE RESULTS ─", "probed fake: ", "\nPLAN ─", "\nATTENTION ─", "\nSCRIPT ", "set -euo pipefail", "\n✔ DRY RUN — nothing"]
         positions = [text.index(t) for t in order]
         self.assertEqual(positions, sorted(positions))
         self.assertNotIn("\033[", text)                  # no color unless asked for

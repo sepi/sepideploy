@@ -167,8 +167,11 @@ def parse(output_text: str, queries: Sequence | None, c: Config) -> State:
 class Query:
     """Read-only. Renders commands whose output lines start with keys of FIELDS."""
 
-    def describe(self) -> str:
-        return type(self).__name__
+    runs_app_code: bool = False     # runs the app's own code (as `user`), though read-only
+
+    def summary(self) -> str:  # pragma: no cover - overridden
+        """What the query reads, in plain words: a line in PROBE, a comment in the probe (4.7)."""
+        raise NotImplementedError
 
     def render(self, c: Config) -> list[str]:  # pragma: no cover - overridden
         raise NotImplementedError
@@ -192,6 +195,9 @@ def for_instances(c: Config, extra: str | None, body: list[str]) -> list[str]:
 
 @dataclass(frozen=True)
 class Python(Query):
+    def summary(self):
+        return "read python3's version and platform"
+
     def render(self, c):
         code = ("import sys, platform; print(sys.version_info[0], sys.version_info[1], "
                 "platform.machine(), platform.libc_ver()[1])")
@@ -201,6 +207,9 @@ class Python(Query):
 @dataclass(frozen=True)
 class Releases(Query):
     """Every release: RELEASE, unit templates, nginx.conf, whether it has `<app>-manage`."""
+
+    def summary(self):
+        return "read the installed releases: records, unit templates, nginx configs"
 
     def render(self, c):
         i = var("id")
@@ -235,6 +244,9 @@ class Instances(Query):
     """The app's instances (and `extra`): links, records, nginx files, snapshots."""
     extra: str | None = None
 
+    def summary(self):
+        return "read the instances: release links, units, database inventory, nginx files, snapshots"
+
     def render(self, c):
         x = var("x")
         site = f'{lit(c.nginx_root)}/sites-available/"$x"'
@@ -265,6 +277,9 @@ class Units(Query):
     names any installed release would give it."""
     extra: str | None = None
 
+    def summary(self):
+        return "read the state of the instances' systemd units"
+
     def render(self, c):
         names = ('{ [ -f "$d/units" ] && cat "$d/units"; '
                  f"printf '%s\\n' {lit(c.app_name)}@\"$x\".service; "
@@ -279,6 +294,9 @@ class Units(Query):
 @dataclass(frozen=True)
 class AnyDatabases(Query):
     """The databases files of all instances on the host (for the uniqueness check)."""
+
+    def summary(self):
+        return "read the database inventories of all instances on the host"
 
     def render(self, c):
         return [f"for f in {lit(c.var_root)}/*/databases; do",
@@ -296,9 +314,16 @@ class Manage(Query):
     args: tuple[str, ...]
 
     READ_ONLY = {("check",), ("migrate", "--plan"), ("help", "--commands")}
+    runs_app_code = True
+    SUMMARIES = {"databases": "read the databases in the settings of {r}",
+                 "check": "run manage check with {r}",
+                 "migrate_plan": "list the pending migrations of {r} (migrate --plan)",
+                 "commands": "list the management commands of {r}"}
 
-    def describe(self):
-        return f"Manage {self.name}"
+    def summary(self):
+        r = self.release_path.rstrip("/").rsplit("/", 1)[-1]
+        r = "the current release" if r == "current-release" else r
+        return self.SUMMARIES.get(self.name, f"run manage {self.name} with {{r}}").format(r=r)
 
     def render(self, c):
         binary = c.manage_bin(self.release_path)
@@ -317,6 +342,9 @@ DATABASES_CODE = ("import json; from django.conf import settings; "
 @dataclass(frozen=True)
 class Cluster(Query):
     """PostgreSQL: database sizes, roles, extensions per database."""
+
+    def summary(self):
+        return "read PostgreSQL: databases and their sizes, roles, extensions"
 
     def render(self, c):
         def psql(sql, db=False):
@@ -338,6 +366,9 @@ class Sizes(Query):
     """du of the instance's var_dirs; free space on lib_root and var_root."""
     instance: str
 
+    def summary(self):
+        return "measure the instance's var dirs, read the free disk space"
+
     def render(self, c):
         dirs = [f"{c.instance_dir(self.instance)}/{d}" for d in c.var_dirs] or ["/nonexistent"]
         return [emit("du", output(sh(["du", "-scb", *dirs]) + " | tail -n 1 | cut -f1"))] + [
@@ -347,6 +378,9 @@ class Sizes(Query):
 
 @dataclass(frozen=True)
 class Incoming(Query):
+    def summary(self):
+        return "list upload leftovers in incoming/"
+
     def render(self, c):
         return [f"for i in {lit(c.lib_root + '/' + c.app_name + '/incoming')}/*; do",
                 f'    [ -e "$i" ] && {emit("incoming", var("i"))}',

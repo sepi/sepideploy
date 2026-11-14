@@ -59,7 +59,7 @@ def screen_style(mode: str = "auto") -> Style:
 PLAIN = Style()
 
 
-# ---------------------------------------------------------------- facts (FOUND)
+# ---------------------------------------------------------------- facts (PROBE RESULTS)
 
 class Fact(NamedTuple):
     label: str
@@ -175,19 +175,28 @@ ICON = "◆"
 
 
 def title(s: Style, text: str, dry_run: bool) -> list[str]:
-    """`◆ sepideploy vX.Y.Z`, then the mode and what runs where, a double rule."""
-    mode = s("DRY RUN", "bold", "yellow") if dry_run else s("LIVE", "bold", "red")
-    return [s(f"{ICON} sepideploy v{__version__}", "bold"), f"{mode}  {s(text, 'bold')}", s.rule("═")]
+    """`◆ sepideploy vX.Y.Z`, a double rule, then the mode and what runs where."""
+    mode = s("[DRY RUN]", "bold", "yellow") if dry_run else s("[LIVE]", "bold", "red")
+    return [s(f"{ICON} sepideploy v{__version__}", "bold"), s.rule("═"), f"{mode} {s(text, 'bold')}"]
 
 
 def format_found(s: Style, found: list[Fact], probed: str) -> list[str]:
-    """FOUND: the facts, `!` for those not as they should be, then where the probe ran."""
-    lines = heading(s, "found")
+    """PROBE RESULTS: the facts, `!` for those not as they should be, then where the probe ran."""
+    lines = heading(s, "probe results")
     width = max((len(f.label) for f in found), default=0)
     for f in found:
         mark = s("!", "bold", "red") + " " if f.problem else "  "
         lines.append(f"  {mark}{f.label:<{width}}  {f.text}")
     lines.append(s(f"      {probed}", "dim"))
+    return lines
+
+
+def format_probe(s: Style, queries: list) -> list[str]:
+    """PROBE: what the probe reads, in plain words, before it runs."""
+    lines = heading(s, "probe")
+    for q in queries:
+        tag = "  " + s("[runs app code]", "cyan") if q.runs_app_code else ""
+        lines.append(f"  • {q.summary()}{tag}")
     return lines
 
 
@@ -257,7 +266,7 @@ def format_script(s: Style, label: str, about: str, text: str) -> list[str]:
 def record(command_line: str, script_name: str, title_text: str, found: list[Fact], probed: str,
            plan: A.Plan) -> list[str]:
     """The stored script's header comments: the document up to ATTENTION, without color."""
-    lines = [command_line, f"script {script_name}", "", *title(PLAIN, title_text, dry_run=False)[:2]]
+    lines = [command_line, f"script {script_name}", "", *title(PLAIN, title_text, dry_run=False)]
     lines += format_found(PLAIN, found, probed) + format_plan(PLAIN, plan) + format_attention(PLAIN, plan.notes)
     return [line.rstrip() for line in lines]
 
@@ -281,6 +290,9 @@ class Report:
     def title(self, text: str, dry_run: bool) -> None:
         self.print(([""] if self.started else []) + title(self.s, text, dry_run))
         self.started = True
+
+    def probe(self, queries: list) -> None:
+        self.print(format_probe(self.s, queries))
 
     def found(self, found: list[Fact], probed: str) -> None:
         self.print(format_found(self.s, found, probed))
