@@ -337,7 +337,7 @@ class ActivateTest(unittest.TestCase):
         self.assertTrue(bash_syntax_ok(text), text)
         self.assertIn("set -euo pipefail", text)
         self.assertIn("command -v pg_dump", text)                   # preflight
-        self.assertIn(f"trap 'sudo systemctl start {MAIN}' EXIT", text)
+        self.assertIn(f"""trap 'echo "↺ undo: stop instance: 1 service" >&2; sudo systemctl start {MAIN}' EXIT""", text)
         self.assertIn("trap - EXIT", text)
         self.assertIn("sudo -u postgres pg_dump -Fc myapp_staging", text)
         self.assertIn("migrate --no-input", text)
@@ -608,6 +608,7 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual((a.dry_run, a.script, a.command), (True, False, "prepare"))
         a = p.parse_args(["-n", "--script", "activate", "--release", "v2", "--instance", X])
         self.assertEqual((a.dry_run, a.script, a.command), (True, True, "activate"))
+        self.assertEqual(p.parse_args(["prepare", "-i", X]).instance, X)
 
     def test_script_option_prints_both_scripts_with_headings(self):
         import contextlib
@@ -787,10 +788,18 @@ class RenderTest(unittest.TestCase):
         self.assertIn("<<'SEPIDEPLOY_EOF_'", text)
         self.assertTrue(bash_syntax_ok(text))
 
+    def test_double_quoted(self):
+        word = render.double_quoted('a "b" $x `y` \\')
+        out = subprocess.run(["bash", "-c", f"printf %s {word}"], capture_output=True, text=True).stdout
+        self.assertEqual(out, 'a "b" $x `y` \\')
+
     def test_trap_stack(self):
         acts = [A.StopInstance(X, (MAIN,)), A.SwitchRelease(X, "a", "b", TS), A.StartInstance(X, (MAIN,))]
         text = render.script([], acts, C)
-        self.assertLess(text.index("trap 'sudo systemctl start"), text.index("# switch release"))
+        trap = text.index("trap '")
+        self.assertLess(trap, text.index("# switch release"))
+        self.assertIn("↺ undo: stop instance", text[trap:text.index("\n", trap)])
+        self.assertIn("sudo systemctl start", text[trap:text.index("\n", trap)])
         between = text[text.index("# switch release"):text.index("# start instance")]
         self.assertIn("trap - EXIT", between)             # cleared before the planned start
 

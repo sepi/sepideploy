@@ -761,7 +761,8 @@ the report module prints during a stage.
    behind a gutter `│ `. The script echoes each action's summary before its
    commands, so the output reads like the plan.
 11. **RESULT:** `✔ DONE`, `✘ FAILED` (with the script's exit code and where it
-   is stored; the undo steps have run), `✘ REFUSED` (a refusal while
+   is stored; the trap announces each undo step it runs as `↺ undo: …` in
+   RUN, or RESULT says that the plan has none), `✘ REFUSED` (a refusal while
    planning, with its reason; nothing ran) or, for a dry run, that nothing was
    uploaded or run.
 
@@ -795,7 +796,7 @@ from the title to ATTENTION, rendered without color.
 ### 5.1 Commands
 
 Commands are run as `sepideploy [global options] <command> [--instance X] [options]`
-or `python -m sepideploy …`. `--instance` is required, except for `install`,
+or `python -m sepideploy …`. `--instance` (`-i`) is required, except for `install`,
 `cleanup` and `status`, which concern the whole app; there is no default
 instance, so a forgotten `--instance` never means production. Global
 options are `-n`/`--dry-run` (4.6), `--script` (prints the probe and the

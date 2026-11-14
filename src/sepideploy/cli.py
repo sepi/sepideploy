@@ -148,7 +148,9 @@ def stage_document(ctx: Context, stage: Stage, r: Report) -> A.Plan:
     if ctx.dry_run:
         r.result(True, "DRY RUN", "nothing was uploaded or run", tone="yellow")
         return plan
-    execute(ctx, name, text, [ctx.transport.upload_command(src, dst) for src, dst in plan.uploads], r)
+    undoable = any(a.undo(ctx.config) for a in plan.actions)
+    execute(ctx, name, text, [ctx.transport.upload_command(src, dst) for src, dst in plan.uploads], r,
+            undoable)
     return plan
 
 
@@ -160,7 +162,8 @@ def script_name(stage: Stage, ts: str) -> str:
     return f"{ts}-{stage.command}-{stage.instance}{number}"
 
 
-def execute(ctx: Context, name: str, text: str, uploads: list[LocalCommand], r: Report) -> None:
+def execute(ctx: Context, name: str, text: str, uploads: list[LocalCommand], r: Report,
+            undoable: bool = False) -> None:
     """RUN and RESULT: store the script locally, upload, then run the script on the target."""
     c = ctx.config
     local = Path(c.project_dir) / "dist" / "scripts" / f"{name}.sh"
@@ -173,7 +176,9 @@ def execute(ctx: Context, name: str, text: str, uploads: list[LocalCommand], r: 
     rc = ctx.transport.run(text, f"{c.log_dir}/{name}.sh", output=r.output)
     took = f"{time.monotonic() - started:.0f} s"
     if rc != 0:
-        r.result(False, "FAILED", f"exit {rc} after {took}; the undo steps ran. Script: {local}")
+        undo = ("undo steps that ran are marked ↺ above" if undoable
+                else "this plan has no undo steps; what ran before the failure stays")
+        r.result(False, "FAILED", f"exit {rc} after {took}; {undo}.\nScript: {local}")
         raise Aborted(f"script failed ({rc})")
     r.result(True, f"DONE in {took}", f"script stored as {c.log_dir}/{name}.sh")
 
@@ -379,7 +384,7 @@ def parser() -> argparse.ArgumentParser:
 
     def cmd(name):
         s = sub.add_parser(name)
-        s.add_argument("--instance", required=name not in app_wide,
+        s.add_argument("-i", "--instance", required=name not in app_wide,
                        help="the instance (optional: shows one instance's units)" if name == "status" else None)
         return s
 

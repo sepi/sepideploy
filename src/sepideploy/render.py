@@ -133,14 +133,20 @@ def script(header: Sequence[str], actions: Sequence, config) -> str:
         lines.append(f"echo {shlex.quote('• ' + action.summary())}")
         lines += action.render(config)
         undo = action.undo(config)
-        if undo:
-            undo_stack.append((action.undo_key(), undo))
+        if undo:        # announced when it runs, so the output shows what was undone
+            undo_stack.append((action.undo_key(),
+                               [f"echo {double_quoted('↺ undo: ' + action.summary())} >&2", *undo]))
             lines += trap_lines(undo_stack)
             trap_set = True
     if trap_set:
         lines += ["", "trap - EXIT"]
     lines += ["", "echo '✔ sepideploy: done'"]
     return "\n".join(lines) + "\n"
+
+
+def double_quoted(text: str) -> str:
+    """A double-quoted shell word; reads better than shlex.quote inside the trap's single quotes."""
+    return '"' + "".join("\\" + ch if ch in '\\"$`' else ch for ch in text) + '"'
 
 
 def trap_lines(undo_stack: list[tuple[object, list[str]]]) -> list[str]:
