@@ -69,6 +69,11 @@ class Config:
     def log_dir(self) -> str:
         return f"{self.log_root}/{self.app_name}"
 
+    def server_name(self, instance: str) -> str:
+        """nginx `server_name` of a new server block: `nginx_server_name` for the default
+        instance, the instance's own name (an FQDN by convention) for every other one."""
+        return self.nginx_server_name if instance == self.instance_name else instance
+
     def main_unit(self, instance: str) -> str:
         return f"{self.app_name}@{instance}.service"
 

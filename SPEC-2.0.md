@@ -248,7 +248,7 @@ from a template built into sepideploy, the same for every app and instance:
 server {
     listen 80;
     listen [::]:80;
-    server_name <nginx_server_name>;
+    server_name <server name>;
     include <nginx_root>/sepideploy/<instance>.conf;
 }
 ```
@@ -769,21 +769,21 @@ The configuration lives in `[tool.sepideploy]` in the app's `pyproject.toml`.
 `sepideploy.local.toml` (git-ignored) overrides it key by key, for
 machine-specific values such as `install_host`.
 
-| Key                       | Default                            | Meaning                                       |
-|---------------------------|------------------------------------|-----------------------------------------------|
-| `app_name`                | `[project] name`                   |                                               |
-| `install_host`            | none                               | the target: an ssh host, or `local` (4.1)     |
-| `instance_name`           | `app_name`                         | default for `--instance`                      |
-| `nginx_server_name`       | `instance_name`                    | `server_name` of a new server block (2.5)     |
-| `lib_root` … `nginx_root` | see 2.1                            | the six roots                                 |
-| `var_dirs`                | `["db", "media"]`                  | var data directories                          |
-| `user`                    | `www-data`                         | owner of var data, group of config; as units  |
-| `manage_env`              | `{"DJANGO_CONFIGURATION": "Prod"}` | environment of `manage`                       |
-| `keep_releases`           | `3`                                | see 3.6                                       |
-| `keep_snapshots`          | `10`                               | automatic snapshots kept per instance         |
-| `protected_instances`     | `[]`                               | instances that refuse destructive plans (4.4) |
-| `extra_pip_args`          | `[]`                               | appended to every pip call                    |
-| `https_proxy`, `no_proxy` | none                               | written to the instance's `environment`       |
+| Key                       | Default                            | Meaning                                                                                            |
+|---------------------------|------------------------------------|----------------------------------------------------------------------------------------------------|
+| `app_name`                | `[project] name`                   |                                                                                                    |
+| `install_host`            | none                               | the target: an ssh host, or `local` (4.1)                                                          |
+| `instance_name`           | `app_name`                         | default for `--instance`                                                                           |
+| `nginx_server_name`       | `instance_name`                    | `server_name` of the default instance's new server block; other instances use their own name (2.5) |
+| `lib_root` … `nginx_root` | see 2.1                            | the six roots                                                                                      |
+| `var_dirs`                | `["db", "media"]`                  | var data directories                                                                               |
+| `user`                    | `www-data`                         | owner of var data, group of config; as units                                                       |
+| `manage_env`              | `{"DJANGO_CONFIGURATION": "Prod"}` | environment of `manage`                                                                            |
+| `keep_releases`           | `3`                                | see 3.6                                                                                            |
+| `keep_snapshots`          | `10`                               | automatic snapshots kept per instance                                                              |
+| `protected_instances`     | `[]`                               | instances that refuse destructive plans (4.4)                                                      |
+| `extra_pip_args`          | `[]`                               | appended to every pip call                                                                         |
+| `https_proxy`, `no_proxy` | none                               | written to the instance's `environment`                                                            |
 
 ### 5.4 Files
 

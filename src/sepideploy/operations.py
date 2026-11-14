@@ -87,15 +87,21 @@ def install(c: Config, st: P.State, build: Build | None, *, overwrite: bool,
                          "installed": ts or timestamp()}, indent=2)
     linked = linking_instances(st, release_id) if replacing else []
     acts: list[A.Action] = []
+
+    # Compute stop actions
     stops = []
     for x in linked:
         units = tuple(u for u in st.instance(x).units if st.unit(u).active == "active")
         if units:
             stops.append(A.StopInstance(x, units))
     acts += stops
+    
+    # Install
     acts.append(A.InstallRelease(release_id, build.wheels, st.python_version, record,
                                 remove_incomplete=existing is None, overwrite=replacing,
                                 has_nginx=build.has_nginx, build_size=build.size))
+
+    # Restart stopped units
     for s in stops:
         main, timers, _ = A.units_by_kind(c, s.instance, s.units)
         acts.append(A.StartInstance(s.instance, tuple(u for u in s.units if u == main or u in timers)))

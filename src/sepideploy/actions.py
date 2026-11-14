@@ -177,7 +177,7 @@ def server_block(c: Config, instance: str) -> str:
         "server {\n"
         "    listen 80;\n"
         "    listen [::]:80;\n"
-        f"    server_name {c.nginx_server_name};\n"
+        f"    server_name {c.server_name(instance)};\n"
         f"    include {c.snippet(instance)};\n"
         "}\n"
     )

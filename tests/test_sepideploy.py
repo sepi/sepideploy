@@ -151,6 +151,14 @@ class BuildHelpersTest(unittest.TestCase):
                 unit_templates(C, Path(d))
 
 
+class ServerNameTest(unittest.TestCase):
+    def test_default_instance_uses_nginx_server_name(self):
+        c = config(instance_name="prod.example.org", nginx_server_name="example.org www.example.org")
+        self.assertEqual(c.server_name("prod.example.org"), "example.org www.example.org")
+        self.assertEqual(c.server_name("staging.example.org"), "staging.example.org")
+        self.assertIn("server_name staging.example.org;", A.server_block(c, "staging.example.org"))
+
+
 class ConfigTest(unittest.TestCase):
     def test_load_and_override(self):
         with tempfile.TemporaryDirectory() as d:
