@@ -7,19 +7,6 @@ from . import probe as P
 from .operations import pending_migrations
 from .config import Config
 
-# The areas of facts each command shows.
-AREAS = {
-    "activate": ("release", "units", "databases", "snapshots", "disk", "nginx", "django"),
-    "update": ("release", "units", "databases", "snapshots", "disk", "nginx", "django"),
-    "rollback": ("release", "units", "snapshots"),
-    "snapshot": ("databases", "snapshots", "disk"),
-    "restore": ("release", "units", "databases", "snapshots", "disk"),
-    "install": ("python", "releases"),
-    "cleanup": ("releases", "snapshots", "incoming"),
-    "upload-snapshot": ("snapshots",),
-}
-
-
 when = A.when
 
 
@@ -39,8 +26,9 @@ def unit_state(u: P.Unit) -> str:
     return u.active or "not installed"
 
 
-def facts(c: Config, st: P.State, command: str, x: str, release: str | None = None) -> list[tuple[str, str]]:
-    areas = AREAS.get(command, ())
+def facts(c: Config, st: P.State, areas: tuple[str, ...], x: str,
+          release: str | None = None) -> list[tuple[str, str]]:
+    """The facts of the given areas, in that order of areas as defined below."""
     inst = st.instance(x)
     out: list[tuple[str, str]] = []
     if "python" in areas:

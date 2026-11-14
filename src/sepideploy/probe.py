@@ -352,12 +352,3 @@ class Incoming(Query):
                 f'    [ -e "$i" ] && {emit("incoming", var("i"))}',
                 "    true",
                 "done"]
-
-
-# The former per-instance queries, for callers in cli.py.
-def UnitStates(instance: str, release: str | None = None) -> Units:
-    return Units(extra=instance)
-
-
-def Snapshots(instance: str) -> Instances:
-    return Instances(extra=instance)

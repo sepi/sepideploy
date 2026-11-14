@@ -559,7 +559,8 @@ class FactsTest(unittest.TestCase):
         st = state(current="v1-py311", previous={"20261101T101500Z": "v0-py311"},
                    units_file=[MAIN, MAIL_TIMER], databases=[PG_DB], server_block=True, include=True,
                    unit_states={MAIN: ("enabled", "active"), MAIL_TIMER: ("disabled", "inactive")})
-        f = dict(facts(C, st, "activate", X, "v2-py311"))
+        from sepideploy.cli import ACTIVATE_FACTS
+        f = dict(facts(C, st, ACTIVATE_FACTS, X, "v2-py311"))
         self.assertIn("running v1-py311 since 1 Nov 2026 10:15 UTC", f["release"])
         self.assertEqual(f["units"], "site active · send_mail timer off (disabled)")
         self.assertIn("myapp_staging", f["databases"])
@@ -571,7 +572,7 @@ class FactsTest(unittest.TestCase):
         from sepideploy.report import facts
         st = state(databases=[PG_DB])
         st.roles.clear()
-        self.assertIn("could not be read", dict(facts(C, st, "snapshot", X))["databases"])
+        self.assertIn("could not be read", dict(facts(C, st, ("databases",), X))["databases"])
 
 
 class ConfirmTest(unittest.TestCase):

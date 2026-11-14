@@ -43,6 +43,16 @@ class Stage:
     build: Callable[[P.State], Build | None] | None = None
     number: int | None = None
     release: str | None = None      # the release the stage switches to, for the facts
+    facts: tuple[str, ...] = ()     # the areas of facts its plan rests on (shown under probe)
+
+
+# The facts each kind of stage rests on (report.facts).
+ACTIVATE_FACTS = ("release", "units", "databases", "snapshots", "disk", "nginx", "django")
+INSTALL_FACTS = ("python", "releases")
+ROLLBACK_FACTS = ("release", "units", "snapshots")
+SNAPSHOT_FACTS = ("databases", "snapshots", "disk")
+RESTORE_FACTS = ("release", "units", "databases", "snapshots", "disk")
+CLEANUP_FACTS = ("releases", "snapshots", "incoming")
 
 
 class Aborted(O.Refused):
@@ -84,7 +94,7 @@ def run_stage(ctx: Context, stage: Stage) -> A.Plan:
     built = stage.build(state) if stage.build else None
     ts = O.timestamp()          # one timestamp per stage: script name, snapshot ids, links (4.2)
     plan = stage.plan(state, built, ts)
-    probe_lines = format_probe(probed, facts(ctx.config, state, stage.command, stage.instance, stage.release))
+    probe_lines = format_probe(probed, facts(ctx.config, state, stage.facts, stage.instance, stage.release))
     print_summary(stage, plan, probe_lines, dry_run=bool(ctx.dry_run))
     if not plan.actions:
         return plan
@@ -187,7 +197,7 @@ def install_stage(ctx: Context, x: str, args, *, prepare: bool = False, number=N
             p.actions.insert(0, A.PrepareDirectories(x))
         return p
 
-    return Stage("install", x, O.probe_install(c), plan, build_step, number), result
+    return Stage("install", x, O.probe_install(c), plan, build_step, number, facts=INSTALL_FACTS), result
 
 
 # ---------------------------------------------------------------- commands
@@ -204,35 +214,36 @@ def cmd_install(ctx, x, args):
 def cmd_activate(ctx, x, args):
     c = ctx.config
     run_stage(ctx, Stage("activate", x, O.probe_instance(c, x, args.release),
-                         lambda st, b, ts: O.activate(c, st, x, args.release, ts=ts), release=args.release))
+                         lambda st, b, ts: O.activate(c, st, x, args.release, ts=ts),
+                         release=args.release, facts=ACTIVATE_FACTS))
 
 
 def cmd_rollback(ctx, x, args):
     c = ctx.config
     run_stage(ctx, Stage("rollback", x, O.probe_instance(c, x, None),
-                         lambda st, b, ts: O.rollback(c, st, x, to=args.to, with_restore=args.restore, ts=ts)))
+                         lambda st, b, ts: O.rollback(c, st, x, to=args.to, with_restore=args.restore, ts=ts),
+                         facts=ROLLBACK_FACTS))
 
 
 def cmd_snapshot(ctx, x, args):
     c = ctx.config
     run_stage(ctx, Stage("snapshot", x, O.probe_instance(c, x, None),
-                         lambda st, b, ts: O.snapshot(c, st, x, label=args.label, stop=args.stop, ts=ts)))
+                         lambda st, b, ts: O.snapshot(c, st, x, label=args.label, stop=args.stop, ts=ts),
+                         facts=SNAPSHOT_FACTS))
 
 
 def cmd_restore(ctx, x, args):
     c = ctx.config
-    queries = O.probe_instance(c, x, None)
-    if args.source and args.source != x:
-        queries.append(P.Snapshots(args.source))
-    run_stage(ctx, Stage("restore", x, queries,
+    run_stage(ctx, Stage("restore", x, O.probe_instance(c, x, None),
                          lambda st, b, ts: O.restore(c, st, x, args.snapshot, source=args.source,
-                                                     relink=args.relink, ts=ts)))
+                                                     relink=args.relink, ts=ts),
+                         facts=RESTORE_FACTS))
 
 
 def cmd_cleanup(ctx, x, args):
     c = ctx.config
-    instances = sorted(probe(ctx, [P.Instances()]).instances)
-    run_stage(ctx, Stage("cleanup", x, O.probe_cleanup(c, instances), lambda st, b, ts: O.cleanup(c, st)))
+    run_stage(ctx, Stage("cleanup", x, O.probe_cleanup(c), lambda st, b, ts: O.cleanup(c, st),
+                         facts=CLEANUP_FACTS))
 
 
 def cmd_update(ctx, x, args):
@@ -245,7 +256,8 @@ def cmd_update(ctx, x, args):
         print("cleanup: planned after stage 2")
         return
     run_stage(ctx, Stage("update", x, O.probe_instance(c, x, rid),
-                         lambda st, b, ts: O.activate(c, st, x, rid, ts=ts), number=2, release=rid))
+                         lambda st, b, ts: O.activate(c, st, x, rid, ts=ts), number=2, release=rid,
+                         facts=ACTIVATE_FACTS))
     cmd_cleanup(ctx, x, args)
 
 
@@ -255,7 +267,7 @@ def cmd_restart(ctx, x, args):
 
 def cmd_status(ctx, x, args):
     c = ctx.config
-    st = probe(ctx, [P.Releases(), P.Instances(extra=x), P.UnitStates(x)])
+    st = probe(ctx, [P.Releases(), P.Instances(extra=x), P.Units(extra=x)])
     print(f"releases of {c.app_name}:")
     for r, rec in sorted(st.releases.items()):
         state = rec.get("installed", "?") if rec else "INCOMPLETE"
@@ -269,7 +281,7 @@ def cmd_status(ctx, x, args):
 
 
 def cmd_snapshots(ctx, x, args):
-    st = probe(ctx, [P.Snapshots(x)])
+    st = probe(ctx, [P.Instances(extra=x)])
     for sid, s in sorted(st.instance(x).snapshots.items()):
         rel = (s.record or {}).get("release") or "-"
         print(f"  {sid:50} {rel:30} {A.human(s.size)}")
@@ -324,7 +336,7 @@ def cmd_upload_snapshot(ctx, x, args):
             raise O.Refused(f"snapshot {sid} exists already")
         return A.Plan([A.UnpackSnapshot(x, sid)], uploads=[(str(path), f"{c.snapshots_dir(x)}/{sid}.tar")])
 
-    run_stage(ctx, Stage("upload-snapshot", x, [P.Snapshots(x)], plan))
+    run_stage(ctx, Stage("upload-snapshot", x, [P.Instances(extra=x)], plan, facts=("snapshots",)))
 
 
 COMMANDS = {
