@@ -378,6 +378,11 @@ for it:
      locally, and the build refuses those that do not come out pure Python,
      naming the two ways out: a version with a wheel for the server, or
      running sepideploy from a venv on the server's Python version;
+   - it checks that the dependency wheels satisfy each other's
+     requirements: pip resolves them for the server's Python and platform
+     against only these wheels, installing nothing (`pip install --dry-run
+     --no-index`), and names a missing one, such as a setuptools that
+     pip-compile left out;
    - it copies the unit templates and `nginx.conf`, and refuses other files
      named `*@.service` or `*@.timer` and placeholders other than
      `@instance@`;
@@ -796,7 +801,7 @@ from the title to ATTENTION, rendered without color.
 ### 5.1 Commands
 
 Commands are run as `sepideploy [global options] <command> [--instance X] [options]`
-or `python -m sepideploy …`. `--instance` (`-i`) is required, except for `install`,
+or `python -m sepideploy …`. `--instance` (`-i`) is required, except for `build`, `install`,
 `cleanup` and `status`, which concern the whole app; there is no default
 instance, so a forgotten `--instance` never means production. Global
 options are `-n`/`--dry-run` (4.6), `--script` (prints the probe and the
@@ -805,6 +810,7 @@ script, also before a real run) and `--yes` (4.4).
 | Command                                                             | Effect                                                                 | See |
 |---------------------------------------------------------------------|------------------------------------------------------------------------|-----|
 | `prepare`                                                           | directories and permissions                                            | 3.1 |
+| `build [--ref <git ref>] [--python 3.X --glibc 2.Y [--machine M]]`  | builds a release locally, as `install` does, and stops                 | 3.2 |
 | `install [--ref <git ref>] [--overwrite] [--extra-pip-args <args>]` | builds and installs a release                                          | 3.2 |
 | `activate --release R`                                              | switches the instance to R, with snapshot and migrations               | 3.3 |
 | `rollback [--to <ts>] [--restore]`                                  | switches back to a previous release, optionally restoring its snapshot | 3.4 |
@@ -827,6 +833,7 @@ the invariants of 4.5.
 | Command                       | Probe                                                  | Scripts                                         |
 |-------------------------------|--------------------------------------------------------|-------------------------------------------------|
 | `prepare`, `restart`          | none                                                   | 1                                               |
+| `build`                       | Python version and platform; none with `--python`      | none: build only                                |
 | `install`                     | Python version and platform, releases                  | build, upload, then 1                           |
 | `activate`                    | links, units, `manage` of R, databases, nginx files    | 1                                               |
 | `rollback`                    | links, releases, units; `--restore`: as `restore`      | 1 (`--ref`: install stage first)                |

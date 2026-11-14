@@ -6,6 +6,7 @@ import argparse
 import dataclasses
 import hashlib
 import os
+import re
 import shlex
 import sys
 import tarfile
@@ -183,6 +184,56 @@ def execute(ctx: Context, name: str, text: str, uploads: list[LocalCommand], r: 
     r.result(True, f"DONE in {took}", f"script stored as {c.log_dir}/{name}.sh")
 
 
+# ---------------------------------------------------------------- build and install
+
+def build_at(c: Config, rid: ReleaseId, server: tuple, ref: str | None) -> Build:
+    """Build the working tree, or the commit `ref` in a temporary worktree (3.2)."""
+    workdir = Path(c.project_dir)
+    if not ref:
+        return build(c, rid, server, workdir)
+    with tempfile.TemporaryDirectory(prefix="sepideploy-") as tmp:
+        tree = Path(tmp) / "tree"
+        LocalCommand(("git", "worktree", "add", "--detach", str(tree), rid.sha), str(workdir)).run()
+        try:
+            return build(c, rid, server, tree)
+        finally:
+            LocalCommand(("git", "worktree", "remove", "--force", str(tree)), str(workdir)).run()
+
+
+def cmd_build(ctx, x, args):
+    """Build a release locally, as install would, and stop: nothing is uploaded (5.1)."""
+    c = ctx.config
+    offline = args.python is not None
+    where = f"for Python {args.python}/{args.machine}, glibc {args.glibc}" if offline else \
+        f"for {ctx.transport.host}"
+    r = Report(ctx.style)
+    r.title(f"build: {c.app_name} {where}", ctx.dry_run, mode="LOCAL")
+    try:
+        if offline:
+            if not args.glibc or not re.fullmatch(r"3\.\d+", args.python):
+                raise O.Refused("offline build needs --python 3.X and --glibc 2.Y "
+                                "(without the glibc, newer manylinux wheels would be refused)")
+            major, _, minor = args.python.partition(".")
+            server = (major, minor, args.machine, args.glibc)
+        else:
+            queries = [P.Python()]
+            r.probe(queries)
+            st = probe(ctx, queries)
+            r.found(facts(c, st, ("python",), x), f"probed {ctx.transport.host}: 1 query")
+            if not st.python:
+                raise O.Refused("the target has no usable python3")
+            server = st.python
+        rid = release_id(Path(c.project_dir), server[0] + server[1], args.ref or "HEAD")
+        r.section("build", rid.id)
+        built = build_at(c, rid, server, args.ref)
+    except (O.Refused, TransportError, LocalError, BuildError) as e:
+        r.result(False, "FAILED", str(e))
+        raise Aborted(str(e)) from None
+    local = f"; built locally: {', '.join(built.local)}" if built.local else ""
+    r.result(True, f"BUILT {rid.id}",
+             f"{len(built.wheels)} wheels, {A.human(built.size)} in {built.dir}{local}")
+
+
 # ---------------------------------------------------------------- install
 
 def install_stage(ctx: Context, x: str, args, *, prepare: bool = False, number=None,
@@ -200,15 +251,7 @@ def install_stage(ctx: Context, x: str, args, *, prepare: bool = False, number=N
         if isinstance(rec, dict) and rec.get("sha") == rid.sha and not rid.dirty:
             return None
         r.section("build", rid.id)
-        if not args.ref:
-            return build(c, rid, st.python, workdir)
-        with tempfile.TemporaryDirectory(prefix="sepideploy-") as tmp:
-            tree = Path(tmp) / "tree"
-            LocalCommand(("git", "worktree", "add", "--detach", str(tree), rid.sha), str(workdir)).run()
-            try:
-                return build(c, rid, st.python, tree)
-            finally:
-                LocalCommand(("git", "worktree", "remove", "--force", str(tree)), str(workdir)).run()
+        return build_at(c, rid, st.python, args.ref)
 
     def plan(st: P.State, built: Build | None, ts: str) -> A.Plan:
         rid = rids[-1]
@@ -362,7 +405,7 @@ def cmd_upload_snapshot(ctx, x, args):
 
 
 COMMANDS = {
-    "prepare": cmd_prepare, "install": cmd_install, "activate": cmd_activate,
+    "prepare": cmd_prepare, "build": cmd_build, "install": cmd_install, "activate": cmd_activate,
     "rollback": cmd_rollback, "snapshot": cmd_snapshot, "snapshots": cmd_snapshots,
     "restore": cmd_restore, "download-snapshot": cmd_download_snapshot,
     "upload-snapshot": cmd_upload_snapshot, "cleanup": cmd_cleanup, "update": cmd_update,
@@ -380,7 +423,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--project", default=".", help="the app's repository (default: .)")
     sub = p.add_subparsers(dest="command", required=True)
 
-    app_wide = {"install", "cleanup", "status"}     # not about one instance; --instance is optional
+    app_wide = {"build", "install", "cleanup", "status"}     # not about one instance; --instance is optional
 
     def cmd(name):
         s = sub.add_parser(name)
@@ -389,6 +432,12 @@ def parser() -> argparse.ArgumentParser:
         return s
 
     cmd("prepare")
+    s = cmd("build")
+    s.add_argument("--ref")
+    s.add_argument("--python", help="build offline for this server Python, e.g. 3.13 (needs --glibc)")
+    s.add_argument("--machine", default="x86_64", help="with --python: the server's machine (default: x86_64)")
+    s.add_argument("--glibc", help="with --python: the server's glibc, e.g. 2.36")
+    s.add_argument("--extra-pip-args", default="")
     for name in ("install", "update"):
         s = cmd(name)
         s.add_argument("--ref")

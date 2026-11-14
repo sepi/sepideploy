@@ -174,9 +174,14 @@ def heading(s: Style, name: str, extra: str = "", tone: str | None = None) -> li
 ICON = "◆"
 
 
-def title(s: Style, text: str, dry_run: bool) -> list[str]:
-    """`◆ sepideploy vX.Y.Z`, a double rule, then the mode and what runs where."""
-    mode = s("[DRY RUN]", "bold", "yellow") if dry_run else s("[LIVE]", "bold", "red")
+def title(s: Style, text: str, dry_run: bool, mode: str | None = None) -> list[str]:
+    """`◆ sepideploy vX.Y.Z`, a double rule, then the mode and what runs where.
+
+    `mode` LOCAL is for commands that touch only this machine (build)."""
+    if mode == "LOCAL":
+        mode = s("[LOCAL]", "bold", "cyan")
+    else:
+        mode = s("[DRY RUN]", "bold", "yellow") if dry_run else s("[LIVE]", "bold", "red")
     return [s(f"{ICON} sepideploy v{__version__}", "bold"), s.rule("═"), f"{mode} {s(text, 'bold')}"]
 
 
@@ -287,8 +292,8 @@ class Report:
             print(line, file=out)
         out.flush()
 
-    def title(self, text: str, dry_run: bool) -> None:
-        self.print(([""] if self.started else []) + title(self.s, text, dry_run))
+    def title(self, text: str, dry_run: bool, mode: str | None = None) -> None:
+        self.print(([""] if self.started else []) + title(self.s, text, dry_run, mode))
         self.started = True
 
     def probe(self, queries: list) -> None:

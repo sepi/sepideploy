@@ -71,6 +71,7 @@ class Build:
     size: int
     has_nginx: bool
     units: tuple[str, ...]
+    local: tuple[str, ...] = ()     # requirements built locally (git, or no wheel for the server)
 
 
 UNIT_RE = re.compile(r".+@\.(service|timer)")
@@ -140,6 +141,42 @@ def without_wheel(output: str, pending: list[str]) -> str | None:
     return next((r for r in pending if requirement_name(r) == name), None)
 
 
+def target_options(major: str, minor: str, machine: str, glibc: str) -> list[str]:
+    """pip's options for the server's Python and platform (wheels only)."""
+    opts = ["--only-binary=:all:", "--python-version", f"{major}{minor}", "--implementation", "cp",
+            "--abi", f"cp{major}{minor}", "--abi", "abi3", "--abi", "none"]
+    for p in manylinux_platforms(machine, glibc):
+        opts += ["--platform", p]
+    return opts
+
+
+def check_complete(py: str, out: Path, app_wheel: str, target: list[str], workdir: Path) -> None:
+    """The dependency wheels must satisfy each other's requirements for the server (3.2).
+
+    pip resolves them for the server's Python and platform against only these
+    wheels, without installing anything. The app wheel is left out: its
+    requirements are the entries of requirements.txt, each already a wheel here,
+    and may be direct URLs that pip would fetch.
+    """
+    deps = sorted(str(p) for p in out.glob("*.whl") if p.name != app_wheel)
+    if not deps:
+        return
+    cmd = [py, "-m", "pip", "install", "--dry-run", "--ignore-installed", "--no-index",
+           "--find-links", str(out), "--disable-pip-version-check", "-q", *target, *deps]
+    try:
+        LocalCommand(tuple(cmd), str(workdir)).run(echo=lambda text: print(
+            "  $ pip install --dry-run … (do the wheels satisfy each other's requirements?)", flush=True))
+    except LocalError as e:
+        m = re.search(r"No matching distribution found for (\S+)", e.output)
+        if not m:
+            raise BuildError(f"the collected wheels do not resolve for the server:\n{e.output.strip()}") from None
+        req = re.search(r"requirement \S+ \(from ([^)]+)\)", e.output)
+        by = f" (required by {req.group(1)})" if req else ""
+        raise BuildError(f"{m.group(1)}{by} is not pinned in requirements.txt, so the release would lack it.\n"
+                         f"  Add it to requirements.in, or, for setuptools or pip, let pip-compile pin them "
+                         f"(allow-unsafe = true under [tool.pip-tools] in pyproject.toml).") from None
+
+
 def not_pure_message(wheel: str, req: str, python: str, machine: str) -> str:
     """Case 3 of 3.2: a package without a wheel for the server that compiles code."""
     tag = f"cp{python.replace('.', '')}/{machine}"
@@ -170,11 +207,8 @@ def build(c: Config, rid: ReleaseId, server: tuple[str, str, str, str], workdir:
 
     index, direct = split_requirements((workdir / "requirements.txt").read_text())
     pending, local = list(index), []
-    cmd = [py, "-m", "pip", "download", "--no-deps", "--only-binary=:all:",
-           "--python-version", f"{major}{minor}", "--implementation", "cp",
-           "--abi", f"cp{major}{minor}", "--abi", "abi3", "--abi", "none"]
-    for p in manylinux_platforms(machine, glibc):
-        cmd += ["--platform", p]
+    target = target_options(major, minor, machine, glibc)
+    cmd = [py, "-m", "pip", "download", "--no-deps", *target]
     reqs = out / "requirements-index.txt"
     while pending:
         # Wheels for the server; a package without one is built locally instead (3.2).
@@ -198,6 +232,8 @@ def build(c: Config, rid: ReleaseId, server: tuple[str, str, str, str], workdir:
             if not w.endswith("-none-any.whl"):
                 raise BuildError(not_pure_message(w, req, f"{major}.{minor}", machine))
 
+    check_complete(py, out, app_wheels[0], target, workdir)
+
     units_dir = out / "units"
     units_dir.mkdir()
     units = unit_templates(c, workdir)
@@ -210,4 +246,4 @@ def build(c: Config, rid: ReleaseId, server: tuple[str, str, str, str], workdir:
     (out / "BUILD").write_text(json.dumps({"id": rid.id, "sha": rid.sha, "version": version}, indent=2) + "\n")
     wheels = tuple(sorted(p.name for p in out.glob("*.whl")))
     size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
-    return Build(rid, out, wheels, version, size, nginx.exists(), tuple(units))
+    return Build(rid, out, wheels, version, size, nginx.exists(), tuple(units), tuple(local + direct))

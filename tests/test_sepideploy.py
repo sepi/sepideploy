@@ -749,6 +749,45 @@ class FormatPlanTest(unittest.TestCase):
         self.assertFalse(use_color("auto", io.StringIO()))
 
 
+class BuildCommandTest(unittest.TestCase):
+    def test_offline_build_needs_glibc(self):
+        from sepideploy import cli
+        args = cli.parser().parse_args(["build", "--python", "3.13"])
+        out = io.StringIO()
+        ctx = cli.Context(C, None, dry_run=False, yes=False)
+        with contextlib.redirect_stdout(out), self.assertRaises(cli.Aborted):
+            cli.cmd_build(ctx, C.app_name, args)
+        self.assertIn("[LOCAL] build: myapp for Python 3.13/x86_64", out.getvalue())
+        self.assertIn("✘ FAILED — offline build needs --python 3.X and --glibc 2.Y", out.getvalue())
+
+    def test_target_options(self):
+        from sepideploy.build import target_options
+        opts = target_options("3", "13", "x86_64", "2.36")
+        self.assertEqual(opts[:3], ["--only-binary=:all:", "--python-version", "313"])
+        self.assertIn("manylinux_2_36_x86_64", opts)
+
+    def test_incomplete_wheels_are_named(self):
+        from sepideploy import build as B
+        from sepideploy.local import LocalError
+
+        def failing(self, echo=None):
+            raise LocalError("command failed (1)",
+                             "ERROR: Could not find a version that satisfies the requirement setuptools "
+                             "(from django-cms) (from versions: none)\n"
+                             "ERROR: No matching distribution found for setuptools\n")
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "django_cms-5.0.6-py3-none-any.whl").write_bytes(b"")
+            orig = B.LocalCommand.run
+            B.LocalCommand.run = failing
+            try:
+                with self.assertRaises(B.BuildError) as e:
+                    B.check_complete("python3", Path(d), "myapp-1.0-py3-none-any.whl", [], Path(d))
+            finally:
+                B.LocalCommand.run = orig
+        self.assertIn("setuptools (required by django-cms) is not pinned", str(e.exception))
+        self.assertIn("allow-unsafe = true", str(e.exception))
+
+
 class WithoutWheelTest(unittest.TestCase):
     OUTPUT = ("ERROR: Ignored the following yanked versions: 2.0b1, 2.0.0, 2.0.1\n"
               "ERROR: Could not find a version that satisfies the requirement svglib==1.5.1 "
