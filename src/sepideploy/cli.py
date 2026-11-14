@@ -118,8 +118,11 @@ def run_stage(ctx: Context, stage: Stage) -> A.Plan:
 def probe_stage(ctx: Context, stage: Stage) -> P.State:
     """Run the stage's probe; a stage without queries needs no connection."""
     if not stage.queries:
+        if ctx.show_script:
+            print("\n  probe script: none (this stage needs no probe)")
         return P.State()
     if ctx.show_script:
+        print("\n  probe script (read-only, runs before planning)\n")
         print(render.probe(stage.queries, ctx.config))
     return probe(ctx, stage.queries)
 
@@ -165,7 +168,7 @@ def print_uploads(uploads: list[LocalCommand]) -> None:
 
 def print_script(text: str) -> None:
     """--script: the rendered script, before it runs (or instead, in a dry run)."""
-    print()
+    print("\n  script\n")
     print(text)
 
 

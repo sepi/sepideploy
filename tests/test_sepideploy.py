@@ -603,6 +603,31 @@ class CommandLineTest(unittest.TestCase):
         a = p.parse_args(["-n", "--script", "activate", "--release", "v2", "--instance", X])
         self.assertEqual((a.dry_run, a.script, a.command), (True, True, "activate"))
 
+    def test_script_option_prints_both_scripts_with_headings(self):
+        import contextlib
+        import io
+        from sepideploy import cli
+
+        class Fake:
+            host = "fake"
+
+            def probe(self, text):
+                return probe_output(current="v1-py311", units_file=[MAIN],
+                                    unit_states={MAIN: ("enabled", "active")})
+
+            def upload_command(self, src, dst):
+                raise AssertionError
+
+        out = io.StringIO()
+        ctx = cli.Context(C, Fake(), dry_run=True, yes=True, show_script=True)
+        with contextlib.redirect_stdout(out):
+            cli.run_stage(ctx, cli.Stage("activate", X, QUERIES, lambda st, b, ts: O.activate(C, st, X, "v2-py311", ts=ts)))
+        text = out.getvalue()
+        self.assertLess(text.index("probe script (read-only"), text.index("DRY RUN plan"))
+        self.assertIn("# sepideploy probe: read-only", text)
+        self.assertLess(text.index("DRY RUN plan"), text.index("\n  script\n"))
+        self.assertIn("set -euo pipefail", text)
+
     def test_stage_without_queries_does_not_probe(self):
         from sepideploy import cli
 
