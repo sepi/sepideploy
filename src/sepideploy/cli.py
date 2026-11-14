@@ -361,9 +361,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--project", default=".", help="the app's repository (default: .)")
     sub = p.add_subparsers(dest="command", required=True)
 
+    app_wide = {"install", "cleanup", "status"}     # not about one instance; --instance is optional
+
     def cmd(name):
         s = sub.add_parser(name)
-        s.add_argument("--instance")
+        s.add_argument("--instance", required=name not in app_wide,
+                       help="the instance (optional: shows one instance's units)" if name == "status" else None)
         return s
 
     cmd("prepare")
@@ -401,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
         if extra:
             c = dataclasses.replace(c, extra_pip_args=tuple(extra))
         ctx = Context(c, Transport(c.install_host), args.dry_run, args.yes, show_script=args.script)
-        COMMANDS[args.command](ctx, args.instance or c.instance_name, args)
+        COMMANDS[args.command](ctx, args.instance or c.app_name, args)
     except Aborted:
         return 2
     except (O.Refused, ConfigError, BuildError, TransportError, LocalError) as e:

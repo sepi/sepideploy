@@ -7,7 +7,9 @@ parses the scripts.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
+import io
 import json
 import re
 import subprocess
@@ -152,8 +154,8 @@ class BuildHelpersTest(unittest.TestCase):
 
 
 class ServerNameTest(unittest.TestCase):
-    def test_default_instance_uses_nginx_server_name(self):
-        c = config(instance_name="prod.example.org", nginx_server_name="example.org www.example.org")
+    def test_instance_name_unless_configured(self):
+        c = config(server_names={"prod.example.org": "example.org www.example.org"})
         self.assertEqual(c.server_name("prod.example.org"), "example.org www.example.org")
         self.assertEqual(c.server_name("staging.example.org"), "staging.example.org")
         self.assertIn("server_name staging.example.org;", A.server_block(c, "staging.example.org"))
@@ -163,12 +165,12 @@ class ConfigTest(unittest.TestCase):
     def test_load_and_override(self):
         with tempfile.TemporaryDirectory() as d:
             Path(d, "pyproject.toml").write_text(
-                '[project]\nname = "myapp"\n[tool.sepideploy]\ninstance_name = "prod.example.org"\n'
+                '[project]\nname = "myapp"\n[tool.sepideploy]\nkeep_releases = 5\n'
                 'var_dirs = ["media"]\n')
             Path(d, "sepideploy.local.toml").write_text('install_host = "srv"\n')
             c = load(d)
-            self.assertEqual((c.app_name, c.instance_name, c.nginx_server_name, c.install_host, c.var_dirs),
-                             ("myapp", "prod.example.org", "prod.example.org", "srv", ("media",)))
+            self.assertEqual((c.app_name, c.keep_releases, c.install_host, c.var_dirs),
+                             ("myapp", 5, "srv", ("media",)))
 
     def test_unknown_key(self):
         with tempfile.TemporaryDirectory() as d:
@@ -584,12 +586,21 @@ class FactsTest(unittest.TestCase):
 
 
 class CommandLineTest(unittest.TestCase):
+    def test_instance_required_except_app_wide(self):
+        from sepideploy import cli
+        p = cli.parser()
+        for argv in (["prepare"], ["activate", "--release", "v2"], ["restore", "S"], ["restart"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                p.parse_args(argv)
+        for argv in (["install"], ["cleanup"], ["status"]):
+            self.assertIsNone(p.parse_args(argv).instance)
+
     def test_dry_run_flags(self):
         from sepideploy import cli
         p = cli.parser()
-        a = p.parse_args(["--dry-run", "prepare"])
+        a = p.parse_args(["--dry-run", "prepare", "--instance", X])
         self.assertEqual((a.dry_run, a.script, a.command), (True, False, "prepare"))
-        a = p.parse_args(["-n", "--script", "activate", "--release", "v2"])
+        a = p.parse_args(["-n", "--script", "activate", "--release", "v2", "--instance", X])
         self.assertEqual((a.dry_run, a.script, a.command), (True, True, "activate"))
 
     def test_stage_without_queries_does_not_probe(self):

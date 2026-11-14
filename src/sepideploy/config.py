@@ -15,8 +15,7 @@ class ConfigError(Exception):
 class Config:
     app_name: str
     install_host: str | None = None
-    instance_name: str = ""
-    nginx_server_name: str = ""
+    server_names: dict = field(default_factory=dict)   # instance -> nginx server_name, if not its name
     lib_root: str = "/usr/local/lib/django"
     etc_root: str = "/usr/local/etc/django"
     var_root: str = "/var/local/django"
@@ -33,12 +32,6 @@ class Config:
     https_proxy: str | None = None
     no_proxy: str | None = None
     project_dir: str = "."
-
-    def __post_init__(self):
-        if not self.instance_name:
-            object.__setattr__(self, "instance_name", self.app_name)
-        if not self.nginx_server_name:
-            object.__setattr__(self, "nginx_server_name", self.instance_name)
 
     # Paths (2.1). All server paths derive from the six roots.
     @property
@@ -70,9 +63,9 @@ class Config:
         return f"{self.log_root}/{self.app_name}"
 
     def server_name(self, instance: str) -> str:
-        """nginx `server_name` of a new server block: `nginx_server_name` for the default
-        instance, the instance's own name (an FQDN by convention) for every other one."""
-        return self.nginx_server_name if instance == self.instance_name else instance
+        """nginx `server_name` of a new server block: the instance's name (an FQDN by
+        convention), unless `server_names` gives other or additional names."""
+        return self.server_names.get(instance, instance)
 
     def main_unit(self, instance: str) -> str:
         return f"{self.app_name}@{instance}.service"
