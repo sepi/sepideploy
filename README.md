@@ -28,13 +28,14 @@ install_host = "server.example.org"
 ## Use
 
 ```sh
-sepideploy --dry-run prepare --instance staging.example.org
+sepideploy -n prepare --instance staging.example.org
 sepideploy update --instance staging.example.org
 sepideploy status
 ```
 
-`--dry-run` probes the server (read-only) and prints the plan; with
-`--dry-run=script` it also prints the probe and the script.
+`-n` (`--dry-run`) probes the server (read-only) and prints the plan; nothing
+runs. `--script` also prints the probe and the rendered script, in a dry run
+or before a real run.
 
 ## Tests
 

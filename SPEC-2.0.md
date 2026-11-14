@@ -704,11 +704,11 @@ script runs, by the commands themselves (`nginx -t`, `pip check`,
 
 ### 4.6 Dry run
 
-| Mode               | Probe             | Plan                                                             |
-|--------------------|-------------------|------------------------------------------------------------------|
-| real               | run on the target | build, upload, script saved, copied to the target, run           |
-| `--dry-run`        | run on the target | build runs; summary and uploads printed; nothing uploaded or run |
-| `--dry-run=script` | run on the target | build runs; script and uploads printed; nothing uploaded or run  |
+| Mode                 | Probe             | Plan                                                             |
+|----------------------|-------------------|------------------------------------------------------------------|
+| real                 | run on the target | build, upload, script saved, copied to the target, run           |
+| `--dry-run`          | run on the target | build runs; summary and uploads printed; nothing uploaded or run |
+| `--dry-run --script` | run on the target | as `--dry-run`, plus the probe and the script printed            |
 
 With `--dry-run`, a stage whose probe needs the result of an earlier stage
 (e.g. `activate` in `update` before the release is installed) is printed as
@@ -720,7 +720,8 @@ With `--dry-run`, a stage whose probe needs the result of an earlier stage
 
 Commands are run as `sepideploy [global options] <command> [--instance X] [options]`
 or `python -m sepideploy …`. `--instance` defaults to `instance_name`. Global
-options are `--dry-run[=script]` (4.6) and `--yes` (4.4).
+options are `-n`/`--dry-run` (4.6), `--script` (prints the probe and the
+script, also before a real run) and `--yes` (4.4).
 
 | Command                                                             | Effect                                                                 | See |
 |---------------------------------------------------------------------|------------------------------------------------------------------------|-----|

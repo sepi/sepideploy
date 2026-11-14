@@ -29,8 +29,9 @@ from .transport import Transport, TransportError
 class Context:
     config: Config
     transport: Transport
-    dry_run: str | None             # None, "summary" or "script"
+    dry_run: bool                   # probe and plan, run nothing
     yes: bool
+    show_script: bool = False       # also print the probe and the script
 
 
 @dataclass
@@ -90,12 +91,13 @@ def run_stage(ctx: Context, stage: Stage) -> A.Plan:
     """probe → [build] → plan → confirm → upload → run (4.2)."""
     started = time.monotonic()
     state = probe_stage(ctx, stage)
-    probed = f"{ctx.transport.host}: {len(stage.queries)} queries, {time.monotonic() - started:.1f} s"
+    probed = (f"{ctx.transport.host}: {len(stage.queries)} queries, {time.monotonic() - started:.1f} s"
+              if stage.queries else "none needed")
     built = stage.build(state) if stage.build else None
     ts = O.timestamp()          # one timestamp per stage: script name, snapshot ids, links (4.2)
     plan = stage.plan(state, built, ts)
     probe_lines = format_probe(probed, facts(ctx.config, state, stage.facts, stage.instance, stage.release))
-    print_summary(stage, plan, probe_lines, dry_run=bool(ctx.dry_run))
+    print_summary(stage, plan, probe_lines, dry_run=ctx.dry_run)
     if not plan.actions:
         return plan
     confirm(ctx, stage.instance, plan)
@@ -103,8 +105,9 @@ def run_stage(ctx: Context, stage: Stage) -> A.Plan:
     print_uploads(uploads)
     name = script_name(stage, ts)
     text = render.script(script_header(stage, name, plan, probe_lines), plan.actions, ctx.config)
+    if ctx.show_script:
+        print_script(text)
     if ctx.dry_run:
-        print_dry_run(ctx, text)
         return plan
     execute(ctx, name, text, uploads)
     return plan
@@ -113,7 +116,10 @@ def run_stage(ctx: Context, stage: Stage) -> A.Plan:
 # ---------------------------------------------------------------- the steps of a stage
 
 def probe_stage(ctx: Context, stage: Stage) -> P.State:
-    if ctx.dry_run == "script":
+    """Run the stage's probe; a stage without queries needs no connection."""
+    if not stage.queries:
+        return P.State()
+    if ctx.show_script:
         print(render.probe(stage.queries, ctx.config))
     return probe(ctx, stage.queries)
 
@@ -157,11 +163,10 @@ def print_uploads(uploads: list[LocalCommand]) -> None:
         print("  upload: " + u.render())
 
 
-def print_dry_run(ctx: Context, text: str) -> None:
-    """The plan is already marked DRY RUN; with --dry-run=script, also show the script."""
-    if ctx.dry_run == "script":
-        print()
-        print(text)
+def print_script(text: str) -> None:
+    """--script: the rendered script, before it runs (or instead, in a dry run)."""
+    print()
+    print(text)
 
 
 # ---------------------------------------------------------------- install
@@ -350,7 +355,8 @@ COMMANDS = {
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sepideploy")
-    p.add_argument("--dry-run", nargs="?", const="summary", choices=["summary", "script"])
+    p.add_argument("-n", "--dry-run", action="store_true", help="probe and print the plan; run nothing")
+    p.add_argument("--script", action="store_true", help="also print the probe and the script")
     p.add_argument("--yes", action="store_true")
     p.add_argument("--project", default=".", help="the app's repository (default: .)")
     sub = p.add_subparsers(dest="command", required=True)
@@ -394,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
         extra = shlex.split(getattr(args, "extra_pip_args", "") or "")
         if extra:
             c = dataclasses.replace(c, extra_pip_args=tuple(extra))
-        ctx = Context(c, Transport(c.install_host), args.dry_run, args.yes)
+        ctx = Context(c, Transport(c.install_host), args.dry_run, args.yes, show_script=args.script)
         COMMANDS[args.command](ctx, args.instance or c.instance_name, args)
     except Aborted:
         return 2

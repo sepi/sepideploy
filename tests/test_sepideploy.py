@@ -546,7 +546,7 @@ class StageTimestampTest(unittest.TestCase):
             def upload_command(self, src, dst):
                 raise AssertionError("no uploads expected")
 
-        ctx = cli.Context(C, FakeTransport(), dry_run="summary", yes=True)
+        ctx = cli.Context(C, FakeTransport(), dry_run=True, yes=True)
         stage = cli.Stage("activate", X, QUERIES, plan)
         result = cli.run_stage(ctx, stage)          # dry run: nothing is uploaded or run
         ts = seen["plan"]
@@ -583,6 +583,28 @@ class FactsTest(unittest.TestCase):
         self.assertIn("could not be read", dict(facts(C, st, ("databases",), X))["databases"])
 
 
+class CommandLineTest(unittest.TestCase):
+    def test_dry_run_flags(self):
+        from sepideploy import cli
+        p = cli.parser()
+        a = p.parse_args(["--dry-run", "prepare"])
+        self.assertEqual((a.dry_run, a.script, a.command), (True, False, "prepare"))
+        a = p.parse_args(["-n", "--script", "activate", "--release", "v2"])
+        self.assertEqual((a.dry_run, a.script, a.command), (True, True, "activate"))
+
+    def test_stage_without_queries_does_not_probe(self):
+        from sepideploy import cli
+
+        class NoConnection:
+            host = "never"
+
+            def probe(self, text):
+                raise AssertionError("probed although the stage has no queries")
+
+        ctx = cli.Context(C, NoConnection(), dry_run=True, yes=True)
+        cli.run_stage(ctx, cli.Stage("prepare", X, [], lambda st, b, ts: O.prepare(C, X)))
+
+
 class ConfirmTest(unittest.TestCase):
     PLAN = A.Plan([A.RestoreSnapshot(X, "/var/local/django/beta/snapshots/S", ())])
 
@@ -591,7 +613,7 @@ class ConfirmTest(unittest.TestCase):
         import io
         from sepideploy import cli
         c = ctx_kw.pop("config", C)
-        ctx = cli.Context(c, None, ctx_kw.get("dry_run"), ctx_kw.get("yes", False))
+        ctx = cli.Context(c, None, ctx_kw.get("dry_run", False), ctx_kw.get("yes", False))
         asked = []
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -620,7 +642,7 @@ class ConfirmTest(unittest.TestCase):
         self.assertIn("is in protected_instances", out)
 
     def test_yes_and_dry_run_do_not_ask(self):
-        for kw, text in (({"yes": True}, "confirmed by --yes"), ({"dry_run": "summary"}, "a real run asks")):
+        for kw, text in (({"yes": True}, "confirmed by --yes"), ({"dry_run": True}, "a real run asks")):
             result, out, asked = self.run_confirm(**kw)
             self.assertEqual((result, asked), ("ok", []))
             self.assertIn(text, out)
@@ -631,7 +653,7 @@ class ConfirmTest(unittest.TestCase):
         from sepideploy import cli
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            cli.confirm(cli.Context(C, None, None, False), X, A.Plan([A.RestartInstance(X)]),
+            cli.confirm(cli.Context(C, None, False, False), X, A.Plan([A.RestartInstance(X)]),
                         ask=lambda p: self.fail("asked"))
         self.assertEqual(out.getvalue(), "")
 
