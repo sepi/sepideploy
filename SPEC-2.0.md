@@ -270,7 +270,7 @@ The snippet is the repository's `nginx.conf`, carried by each release:
   configuration always match, also after a rollback. certbot does not touch
   the snippet, since it contains no `server_name`.
 
-While an instance is stopped (during `activate` and `restore`), nginx cannot
+While an instance is stopped (during `activate` and `restore-snapshot`), nginx cannot
 reach its socket. The snippet should therefore show a maintenance page, with
 status 503 so that clients and search engines treat it as temporary:
 
@@ -294,7 +294,7 @@ by `user`, and the databases listed in the instance's `databases`.
 
 A snapshot's id is `<YYYYMMDDTHHMMSSZ>-<label>`. The label is given by the
 user (default `manual`), or is `pre-<release id>` for snapshots taken by
-`activate` and `pre-restore` for those taken by `restore`.
+`activate` and `pre-restore` for those taken by `restore-snapshot`.
 
 A snapshot contains:
 
@@ -458,7 +458,7 @@ a previous release:
 - Without `--restore`, sepideploy stops the instance, switches it (as in 3.3
   step 6, including the nginx snippet) and starts it. The var data stays at
   the newer schema.
-- With `--restore`, sepideploy runs `restore --relink` with the snapshot that
+- With `--restore`, sepideploy runs `restore-snapshot --relink` with the snapshot that
   has the target link's timestamp. That snapshot was taken by the `activate`
   that replaced the target release, so it records that release. If there is
   no such snapshot (links created by `rollback` have none), the rollback is
@@ -467,16 +467,16 @@ a previous release:
 
 ### 3.5 Snapshots
 
-`snapshot [--label L] [--stop]` takes a snapshot of an instance:
+`create-snapshot [--label L] [--stop]` takes a snapshot of an instance:
 
 - It dumps the databases first (`pg_dump -Fc` as `postgres`), then copies the
   files, then writes `SHA256SUMS`.
 - By default the snapshot is taken while the instance runs; `--stop` stops
-  the instance for the duration. Snapshots taken by `activate` and `restore`
+  the instance for the duration. Snapshots taken by `activate` and `restore-snapshot`
   are always taken with the instance stopped.
 - A live snapshot is refused if `databases` lists SQLite databases.
 
-`restore S [--from Y] [--relink]` restores snapshot S of instance Y (by
+`restore-snapshot S [--from Y] [--relink]` restores snapshot S of instance Y (by
 default the instance itself) into instance X:
 
 1. The restore is destructive, so the user confirms it (see 4.4). It is
@@ -701,7 +701,7 @@ tests assert them on the actions of every test scenario (see 7.3):
 - Every path in an action is below one of the six roots.
 - Only `SwitchRelease`, `UpdateUnits` and `NginxConfig` change release links,
   unit files and nginx files, and
-  only within `activate`, `rollback` and `restore --relink`.
+  only within `activate`, `rollback` and `restore-snapshot --relink`.
 - No `Delete` targets a release that an instance links as
   `current-release`.
 
@@ -814,9 +814,9 @@ script, also before a real run) and `--yes` (4.4).
 | `install [--ref <git ref>] [--overwrite] [--extra-pip-args <args>]` | builds and installs a release                                          | 3.2 |
 | `activate --release R`                                              | switches the instance to R, with snapshot and migrations               | 3.3 |
 | `rollback [--to <ts>] [--restore]`                                  | switches back to a previous release, optionally restoring its snapshot | 3.4 |
-| `snapshot [--label L] [--stop]`                                     | takes a snapshot                                                       | 3.5 |
-| `snapshots`                                                         | lists snapshots: id, release, age, size                                | 3.5 |
-| `restore S [--from Y] [--relink]`                                   | restores snapshot S (of Y, default the instance)                       | 3.5 |
+| `create-snapshot [--label L] [--stop]`                              | takes a snapshot                                                       | 3.5 |
+| `list-snapshots`                                                    | lists snapshots: id, release, size                                     | 3.5 |
+| `restore-snapshot S [--from Y] [--relink]`                          | restores snapshot S (of Y, default the instance)                       | 3.5 |
 | `download-snapshot S`, `upload-snapshot F`                          | moves snapshots between server and developer's machine                 | 3.5 |
 | `cleanup`                                                           | deletes old releases, snapshots, `incoming/` leftovers                 | 3.6 |
 | `update`                                                            | `prepare` + `install` + `activate` + `cleanup`                         | 3.7 |
@@ -836,11 +836,11 @@ the invariants of 4.5.
 | `build`                       | Python version and platform; none with `--python`      | none: build only                                |
 | `install`                     | Python version and platform, releases                  | build, upload, then 1                           |
 | `activate`                    | links, units, `manage` of R, databases, nginx files    | 1                                               |
-| `rollback`                    | links, releases, units; `--restore`: as `restore`      | 1 (`--ref`: install stage first)                |
-| `snapshot`                    | databases, previous snapshot; `--stop`: units          | 1                                               |
-| `restore`                     | `SNAPSHOT`, databases, releases, units, `post_restore` | 1                                               |
+| `rollback`                    | links, releases, units; `--restore`: as `restore-snapshot` | 1 (`--ref`: install stage first)            |
+| `create-snapshot`             | databases, previous snapshot; `--stop`: units          | 1                                               |
+| `restore-snapshot`            | `SNAPSHOT`, databases, releases, units, `post_restore` | 1                                               |
 | `cleanup`                     | releases, links, snapshots, `incoming/`                | 1                                               |
-| `status`, `snapshots`         | everything shown                                       | none                                            |
+| `status`, `list-snapshots`    | everything shown                                       | none                                            |
 | `upload-snapshot`             | snapshot ids                                           | upload, then 1                                  |
 | `update`                      | as `install`; then as `activate`; then as `cleanup`    | 3: `prepare` + `install`; `activate`; `cleanup` |
 | `manage`, `download-snapshot` | none                                                   | none (4.2)                                      |
@@ -939,7 +939,7 @@ a development dependency of the app (7.1).
 
 ### 6.2 Constraints
 
-- `activate` and `restore` stop the instance; there is no zero-downtime
+- `activate` and `restore-snapshot` stop the instance; there is no zero-downtime
   switch. `install` runs while the instance keeps serving; the downtime of
   `activate` consists of the snapshot, the migrations and the start, and
   nginx shows the maintenance page meanwhile (see 2.5).

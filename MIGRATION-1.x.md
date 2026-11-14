@@ -92,8 +92,8 @@ templates are deleted.
 |--------------------------------|-------------------------------|
 | `all`, `update`                | `update`                      |
 | `prepare`, `restart`, `manage` | same name                     |
-| `backup`, `list-backups`       | `snapshot`, `snapshots`       |
+| `backup`, `list-backups`       | `create-snapshot`, `list-snapshots` |
 | `download-backup`              | `download-snapshot`           |
-| `push-to-server`, `upload-var` | `upload-snapshot` + `restore` |
+| `push-to-server`, `upload-var` | `upload-snapshot` + `restore-snapshot` |
 | `restore-local`                | out of scope (6.3)            |
 | `update-sepideploy`            | pin a new version (7.1)       |

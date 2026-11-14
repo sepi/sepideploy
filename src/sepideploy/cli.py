@@ -289,16 +289,16 @@ def cmd_rollback(ctx, x, args):
                          facts=ROLLBACK_FACTS))
 
 
-def cmd_snapshot(ctx, x, args):
+def cmd_create_snapshot(ctx, x, args):
     c = ctx.config
-    run_stage(ctx, Stage("snapshot", x, O.probe_instance(c, x, None),
+    run_stage(ctx, Stage("create-snapshot", x, O.probe_instance(c, x, None),
                          lambda st, b, ts: O.snapshot(c, st, x, label=args.label, stop=args.stop, ts=ts),
                          facts=SNAPSHOT_FACTS))
 
 
-def cmd_restore(ctx, x, args):
+def cmd_restore_snapshot(ctx, x, args):
     c = ctx.config
-    run_stage(ctx, Stage("restore", x, O.probe_instance(c, x, None),
+    run_stage(ctx, Stage("restore-snapshot", x, O.probe_instance(c, x, None),
                          lambda st, b, ts: O.restore(c, st, x, args.snapshot, source=args.source,
                                                      relink=args.relink, ts=ts),
                          facts=RESTORE_FACTS))
@@ -345,7 +345,7 @@ def cmd_status(ctx, x, args):
                 print(f"  {u:60} {s.enabled or '-':10} {s.active or '-'}")
 
 
-def cmd_snapshots(ctx, x, args):
+def cmd_list_snapshots(ctx, x, args):
     st = probe(ctx, [P.Instances(extra=x)])
     for sid, s in sorted(st.instance(x).snapshots.items()):
         rel = (s.record or {}).get("release") or "-"
@@ -406,60 +406,137 @@ def cmd_upload_snapshot(ctx, x, args):
 
 COMMANDS = {
     "prepare": cmd_prepare, "build": cmd_build, "install": cmd_install, "activate": cmd_activate,
-    "rollback": cmd_rollback, "snapshot": cmd_snapshot, "snapshots": cmd_snapshots,
-    "restore": cmd_restore, "download-snapshot": cmd_download_snapshot,
+    "rollback": cmd_rollback, "create-snapshot": cmd_create_snapshot, "list-snapshots": cmd_list_snapshots,
+    "restore-snapshot": cmd_restore_snapshot, "download-snapshot": cmd_download_snapshot,
     "upload-snapshot": cmd_upload_snapshot, "cleanup": cmd_cleanup, "update": cmd_update,
     "restart": cmd_restart, "manage": cmd_manage, "status": cmd_status,
 }
 
 
-def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="sepideploy")
-    p.add_argument("-n", "--dry-run", action="store_true", help="probe and print the plan; run nothing")
-    p.add_argument("--script", action="store_true", help="also print the probe and the script")
-    p.add_argument("--yes", action="store_true")
-    p.add_argument("--color", choices=("auto", "always", "never"), default="auto",
-                   help="color the output (default: only on a terminal without NO_COLOR)")
-    p.add_argument("--project", default=".", help="the app's repository (default: .)")
-    sub = p.add_subparsers(dest="command", required=True)
+# Each command: (one line for the command list, the description shown by `<command> -h`).
+HELP = {
+    "prepare": ("create an instance's directories",
+                "Create the instance's directories and set their permissions (spec 3.1). "
+                "Safe to run again. The .env and the PostgreSQL databases and roles are yours to create."),
+    "build": ("build a release locally, without installing it",
+              "Build a release into dist/releases/<id>/ exactly as install would, then stop: "
+              "nothing is uploaded (spec 3.2). The server's Python is probed, unless --python "
+              "and --glibc give it, which needs no server at all."),
+    "install": ("build a release and install it on the server",
+                "Build a release locally and install it under releases/<id>/ on the server "
+                "(spec 3.2). A release is shared by all instances; no instance uses it until "
+                "activate."),
+    "update": ("prepare, install, activate and clean up, in three stages",
+               "prepare + install, then activate the new release, then cleanup (spec 3.7). "
+               "Each stage is planned from its own probe and confirmed on its own."),
+    "activate": ("switch an instance to an installed release",
+                 "Switch the instance to release R (spec 3.3): stop it, take a snapshot, migrate, "
+                 "switch links, units and nginx config, start it. A failed migration restores "
+                 "the snapshot."),
+    "rollback": ("switch an instance back to a previous release",
+                 "Switch back to the release before the last switch, or the one of --to (spec 3.4). "
+                 "Only the code goes back, unless --restore also restores the data."),
+    "create-snapshot": ("take a snapshot of an instance's var data",
+                 "Dump the instance's databases and copy its var dirs into snapshots/<id>/ (spec 3.5)."),
+    "list-snapshots": ("list an instance's snapshots", "List the instance's snapshots: id, release, size."),
+    "restore-snapshot": ("restore a snapshot into an instance",
+                "Replace the instance's data with snapshot S (spec 3.5), of this instance or, with "
+                "--from, of another one. A pre-restore snapshot is taken first."),
+    "download-snapshot": ("copy a snapshot from the server to this machine",
+                          "Save snapshot S as dist/snapshots/<instance>/S.tar and verify its checksums."),
+    "upload-snapshot": ("copy a snapshot from this machine to the server",
+                        "Upload a snapshot .tar (from download-snapshot) into the instance's snapshots."),
+    "cleanup": ("delete unused releases, old snapshots and upload leftovers",
+                "Delete releases beyond keep_releases that no instance runs, automatic snapshots "
+                "beyond keep_snapshots, and leftovers in incoming/ (spec 3.6)."),
+    "restart": ("restart an instance's main service", "Restart the instance's main service."),
+    "manage": ("run a Django management command against an instance",
+               "Run <app>-manage of the instance's current release as the app's user, e.g. "
+               "`sepideploy manage -i X -- createsuperuser` (with a terminal if you have one)."),
+    "status": ("show releases, instances and units", "Show the installed releases and the instances "
+               "that run them; with --instance, also that instance's units and their state."),
+}
 
-    app_wide = {"build", "install", "cleanup", "status"}     # not about one instance; --instance is optional
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="sepideploy",
+        description="Deploy a Python web app to a bare Linux server: immutable releases, several\n"
+                    "instances, a var data snapshot before every switch. Every command shows what\n"
+                    "it reads and plans before anything runs.",
+        epilog="examples:\n"
+               "  sepideploy -n --script update -i staging.example.org   show everything, run nothing\n"
+               "  sepideploy update -i staging.example.org\n"
+               "  sepideploy install -h                                  help of one command",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-n", "--dry-run", action="store_true",
+                   help="probe and print the plan; upload and run nothing")
+    p.add_argument("--script", action="store_true",
+                   help="also print the probe script and the script, before they run")
+    p.add_argument("--yes", action="store_true",
+                   help="confirm destructive plans without asking (protected_instances still refuse)")
+    p.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                   help="color the output (default auto: only on a terminal without NO_COLOR)")
+    p.add_argument("--project", default=".", metavar="DIR",
+                   help="the app's repository, with pyproject.toml (default: .)")
+    sub = p.add_subparsers(dest="command", required=True, metavar="<command>",
+                           title="commands", description="run `sepideploy <command> -h` for its options")
+
+    app_wide = {"build", "install", "cleanup"}      # about the whole app: no --instance
 
     def cmd(name):
-        s = sub.add_parser(name)
-        s.add_argument("-i", "--instance", required=name not in app_wide,
-                       help="the instance (optional: shows one instance's units)" if name == "status" else None)
+        summary, description = HELP[name]
+        s = sub.add_parser(name, help=summary, description=description)
+        if name == "status":
+            s.add_argument("-i", "--instance", help="also show this instance's units")
+        elif name not in app_wide:
+            s.add_argument("-i", "--instance", required=True,
+                           help="the instance, e.g. staging.example.org (there is no default)")
         return s
+
+    def build_options(s):
+        s.add_argument("--ref", metavar="REF",
+                       help="build this branch, tag or commit (in a temporary worktree) "
+                            "instead of the working tree")
+        s.add_argument("--extra-pip-args", default="", metavar="ARGS",
+                       help="appended to every pip call, e.g. \"--proxy http://proxy:3128\"")
 
     cmd("prepare")
     s = cmd("build")
-    s.add_argument("--ref")
-    s.add_argument("--python", help="build offline for this server Python, e.g. 3.13 (needs --glibc)")
+    build_options(s)
+    s.add_argument("--python", metavar="3.X", help="build offline for this server Python (needs --glibc)")
+    s.add_argument("--glibc", metavar="2.Y", help="with --python: the server's glibc version")
     s.add_argument("--machine", default="x86_64", help="with --python: the server's machine (default: x86_64)")
-    s.add_argument("--glibc", help="with --python: the server's glibc, e.g. 2.36")
-    s.add_argument("--extra-pip-args", default="")
     for name in ("install", "update"):
         s = cmd(name)
-        s.add_argument("--ref")
-        s.add_argument("--overwrite", action="store_true")
-        s.add_argument("--extra-pip-args", default="")
-    cmd("activate").add_argument("--release", required=True)
+        build_options(s)
+        s.add_argument("--overwrite", action="store_true",
+                       help="reinstall a release that exists from another commit or would be built "
+                            "from a dirty tree (stops the instances running it meanwhile)")
+    cmd("activate").add_argument("--release", required=True, metavar="R",
+                                 help="the installed release to switch to (see status)")
     s = cmd("rollback")
-    s.add_argument("--to")
-    s.add_argument("--restore", action="store_true")
-    s = cmd("snapshot")
-    s.add_argument("--label", default="manual")
-    s.add_argument("--stop", action="store_true")
-    cmd("snapshots")
-    s = cmd("restore")
-    s.add_argument("snapshot")
-    s.add_argument("--from", dest="source")
-    s.add_argument("--relink", action="store_true")
-    cmd("download-snapshot").add_argument("snapshot")
-    cmd("upload-snapshot").add_argument("file")
+    s.add_argument("--to", metavar="TS", help="the timestamp of a previous-release-TS link "
+                                              "(default: the newest)")
+    s.add_argument("--restore", action="store_true",
+                   help="also restore the snapshot taken at that switch (data go back too)")
+    s = cmd("create-snapshot")
+    s.add_argument("--label", default="manual", help="part of the snapshot id (default: manual)")
+    s.add_argument("--stop", action="store_true",
+                   help="stop the instance during the snapshot, for a consistent copy of the files")
+    cmd("list-snapshots")
+    s = cmd("restore-snapshot")
+    s.add_argument("snapshot", metavar="S", help="the snapshot id (see list-snapshots)")
+    s.add_argument("--from", dest="source", metavar="INSTANCE",
+                   help="take the snapshot from this instance, e.g. prod's for staging")
+    s.add_argument("--relink", action="store_true",
+                   help="also switch to the release the snapshot was taken with")
+    cmd("download-snapshot").add_argument("snapshot", metavar="S", help="the snapshot id (see list-snapshots)")
+    cmd("upload-snapshot").add_argument("file", metavar="FILE", help="a snapshot .tar from download-snapshot")
     cmd("cleanup")
     cmd("restart")
-    cmd("manage").add_argument("args", nargs=argparse.REMAINDER)
+    cmd("manage").add_argument("args", nargs=argparse.REMAINDER, metavar="-- ARGS",
+                               help="the management command and its arguments, after --")
     cmd("status")
     return p
 
@@ -473,7 +550,7 @@ def main(argv: list[str] | None = None) -> int:
             c = dataclasses.replace(c, extra_pip_args=tuple(extra))
         ctx = Context(c, Transport(c.install_host), args.dry_run, args.yes, show_script=args.script,
                       style=screen_style(args.color))
-        COMMANDS[args.command](ctx, args.instance or c.app_name, args)
+        COMMANDS[args.command](ctx, getattr(args, "instance", None) or c.app_name, args)
     except Aborted:
         return 2
     except (O.Refused, ConfigError, BuildError, TransportError, LocalError) as e:

@@ -6,6 +6,7 @@ parses the scripts.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import contextlib
 import dataclasses
@@ -595,11 +596,23 @@ class CommandLineTest(unittest.TestCase):
     def test_instance_required_except_app_wide(self):
         from sepideploy import cli
         p = cli.parser()
-        for argv in (["prepare"], ["activate", "--release", "v2"], ["restore", "S"], ["restart"]):
+        for argv in (["prepare"], ["activate", "--release", "v2"], ["restore-snapshot", "S"], ["restart"]):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 p.parse_args(argv)
-        for argv in (["install"], ["cleanup"], ["status"]):
-            self.assertIsNone(p.parse_args(argv).instance)
+        for argv in (["build"], ["install"], ["cleanup"]):
+            self.assertFalse(hasattr(p.parse_args(argv), "instance"))
+        self.assertIsNone(p.parse_args(["status"]).instance)
+
+    def test_every_command_and_option_has_help(self):
+        from sepideploy import cli
+        p = cli.parser()
+        sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
+        self.assertEqual(set(sub.choices), set(cli.COMMANDS))
+        for name, s in sub.choices.items():
+            self.assertTrue(s.description, name)
+            for a in s._actions:
+                if not isinstance(a, argparse._HelpAction):
+                    self.assertTrue(a.help, f"{name} {a.dest}")
 
     def test_dry_run_flags(self):
         from sepideploy import cli
