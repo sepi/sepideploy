@@ -139,12 +139,20 @@ def databases_from_settings(c: Config, st: P.State, x: str) -> tuple[dict, ...]:
     return tuple(result)
 
 
+def pgpass_private(mode: str) -> bool:
+    """libpq reads a password file only if neither group nor others have any access."""
+    return mode.isdigit() and int(mode, 8) & 0o077 == 0
+
+
 def check_login(c: Config, st: P.State, x: str, d: dict) -> None:
     """sepideploy works on a database only as its owner, with the instance's pgpass (2.8)."""
     pgpass, port = c.pgpass(x), d.get("port") or "5432"
     line = f"localhost:{port}:{d['name']}:{d['owner']}:<password>"
     if st.pgpass == "missing":
-        raise Refused(f"{pgpass} does not exist; the admin writes it (mode 0600) with the line\n  {line}")
+        raise Refused(f"{pgpass} does not exist; run prepare, then add the line\n  {line}")
+    if st.pgpass_mode and not pgpass_private(st.pgpass_mode):
+        raise Refused(f"{pgpass} has mode {st.pgpass_mode}, so libpq ignores it; "
+                      "run prepare, which sets it to 0600")
     login = st.logins.get(d["name"])
     if login is None:
         raise Refused(f"{pgpass} has no line for database {d['name']}; add\n  {line}")

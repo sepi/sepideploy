@@ -80,7 +80,7 @@ def probe_output(*, current=None, previous=None, units_file=None, unit_states=No
     if login is None:
         lines.append("pgpass\tmissing")
     else:
-        lines += ["pgpass\tpresent",
+        lines += ["pgpass\tpresent", "pgpass.mode\t600",
                   f"login\tmyapp_staging\tmyapp_staging\t5432\t{login}\t"
                   + (b64("1000000") if login == "0" else b64("FATAL:  password authentication failed"))]
         if login == "0":
@@ -794,6 +794,52 @@ class FormatPlanTest(unittest.TestCase):
         self.assertFalse(use_color("auto", io.StringIO()))
 
 
+class PrepareFilesTest(unittest.TestCase):
+    """Runs prepare's script in bash, with all roots in a temporary directory and sudo
+    stubbed (chown and chgrp do nothing, everything else runs as the test user)."""
+
+    def run_prepare(self, d: str) -> Config:
+        c = config(**{k: f"{d}/{k}" for k in ("lib_root", "etc_root", "var_root", "log_root",
+                                               "systemd_root", "nginx_root")})
+        bin_dir = Path(d, "bin")
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "sudo").write_text('#!/bin/bash\ncase "$1" in chown|chgrp) exit 0;; esac\nexec "$@"\n')
+        (bin_dir / "sudo").chmod(0o755)
+        text = render.script([], [A.PrepareDirectories(X)], c)
+        r = subprocess.run(["bash", "-c", text], capture_output=True, text=True,
+                           env={"PATH": f"{bin_dir}:/usr/bin:/bin"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return c
+
+    def test_creates_missing_files_and_keeps_existing_ones(self):
+        with tempfile.TemporaryDirectory() as d:
+            etc = Path(d, "etc_root", X)
+            etc.mkdir(parents=True)
+            (etc / ".env").write_text("DJANGO_SECRET_KEY=admin's\n")
+            (etc / ".env").chmod(0o644)
+            c = self.run_prepare(d)
+            self.assertEqual((etc / ".env").read_text(), "DJANGO_SECRET_KEY=admin's\n")
+            self.assertEqual((etc / ".env").stat().st_mode & 0o777, 0o640)
+            pgpass = Path(c.pgpass(X))
+            self.assertIn("localhost:5432:<database>:<owner role>:<password>", pgpass.read_text())
+            self.assertEqual(pgpass.stat().st_mode & 0o777, 0o600)
+            pgpass.write_text("localhost:5432:db:owner:secret\n")
+            self.run_prepare(d)                             # again: contents stay
+            self.assertEqual(pgpass.read_text(), "localhost:5432:db:owner:secret\n")
+
+    def test_existence_is_tested_as_root(self):
+        text = "\n".join(A.PrepareDirectories(X).render(C))
+        self.assertIn(f"sudo test -e /usr/local/etc/django/{X}/.env || sudo install -m 0640", text)
+
+    def test_readable_pgpass_is_refused(self):
+        st = state()
+        st.pgpass_mode = "644"
+        with self.assertRaisesRegex(O.Refused, "has mode 644, so libpq ignores it; run prepare"):
+            O.activate(C, st, X, "v2-py311", ts=TS)
+        self.assertEqual([O.pgpass_private(m) for m in ("600", "400", "640", "604")],
+                         [True, True, False, False])
+
+
 class LoginsQueryTest(unittest.TestCase):
     """Runs the Logins query in bash, with sudo and psql replaced by stubs."""
 
@@ -815,6 +861,7 @@ case "$sql" in *size*) echo 4096;; *extname*) echo postgis;; esac
             if pgpass is not None:
                 Path(c.etc_dir(X)).mkdir(parents=True)
                 Path(c.pgpass(X)).write_text(pgpass)
+                Path(c.pgpass(X)).chmod(0o600)
             text = "\n".join(P.Logins(X).render(c))
             out = subprocess.run(["bash", "-c", text], capture_output=True, text=True,
                                  env={"PATH": f"{bin_dir}:/usr/bin:/bin"}).stdout
@@ -823,7 +870,7 @@ case "$sql" in *size*) echo 4096;; *extname*) echo postgis;; esac
     def test_logs_in_with_each_line(self):
         st = self.run_query("# comment\nlocalhost:5432:app_db:good:secret\n"
                             "localhost:*:other_db:bad:wrong\n*:*:*:good:catch-all\n")
-        self.assertEqual(st.pgpass, "present")
+        self.assertEqual((st.pgpass, st.pgpass_mode), ("present", "600"))
         self.assertEqual(st.logins["app_db"], {"owner": "good", "port": "5432", "ok": True, "error": ""})
         self.assertEqual((st.db_sizes["app_db"], st.extensions["app_db"]), (4096, ["postgis"]))
         bad = st.logins["other_db"]

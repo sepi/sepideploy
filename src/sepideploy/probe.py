@@ -68,6 +68,7 @@ class State:
     db_sizes: dict[str, int] = field(default_factory=dict)
     extensions: dict[str, list[str]] = field(default_factory=dict)
     pgpass: str = ""                # the instance's pgpass: "present", "missing", or "" (not probed)
+    pgpass_mode: str = ""           # its mode in octal, e.g. "600"
     logins: dict[str, dict] = field(default_factory=dict)   # database -> {owner, port, ok, error} (2.8)
     any_databases: dict[str, list[dict]] = field(default_factory=dict)
     du: int = 0
@@ -144,6 +145,7 @@ FIELDS: dict[str, tuple[str, Setter]] = {
     "manage": ("manage", lambda st, f, c: st.manage.__setitem__(f[0], (num(f[1]), decode(f[2])))),
     "db": ("db_sizes", lambda st, f, c: st.db_sizes.__setitem__(f[0], num(f[1]))),
     "pgpass": ("pgpass", lambda st, f, c: setattr(st, "pgpass", f[0])),
+    "pgpass.mode": ("pgpass_mode", lambda st, f, c: setattr(st, "pgpass_mode", f[0])),
     "login": ("logins", lambda st, f, c: st.logins.__setitem__(
         f[0], {"owner": f[1], "port": f[2], "ok": f[3] == "0", "error": "" if f[3] == "0" else decode(f[4])})),
     "extension": ("extensions", lambda st, f, c: st.extensions.setdefault(f[0], []).append(f[1])),
@@ -362,6 +364,7 @@ class Logins(Query):
                     f'-c {lit(sql)} </dev/null')
         return [f"if sudo test -f {f}; then",
                 f"    {emit('pgpass', 'present')}",
+                f"    {emit('pgpass.mode', output(f'sudo stat -c %a {f}'))}",
                 f"    sudo grep -v '^[[:space:]]*#' {f} | while IFS=: read -r h p n u rest; do",
                 '        [ -n "$n" ] && [ "$n" != "*" ] || continue',
                 '        [ "$p" = "*" ] || [ -z "$p" ] && p=5432',

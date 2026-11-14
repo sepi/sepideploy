@@ -16,7 +16,7 @@ from typing import NamedTuple, TextIO
 
 from . import actions as A
 from . import probe as P
-from .operations import pending_migrations
+from .operations import pending_migrations, pgpass_private
 from . import __version__
 from .config import Config
 
@@ -127,6 +127,8 @@ def facts(c: Config, st: P.State, areas: tuple[str, ...], x: str,
                              f"login as {login['owner']} ok")
             else:
                 why = ("no pgpass" if st.pgpass == "missing" else
+                       f"pgpass mode {st.pgpass_mode}, ignored by libpq"
+                       if st.pgpass_mode and not pgpass_private(st.pgpass_mode) else
                        "no pgpass line" if login is None else "login FAILED")
                 parts.append(f"{d['name']}: {why} (as {d.get('owner')})")
                 problem = True

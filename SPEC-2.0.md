@@ -82,8 +82,8 @@ the release id. The roots follow the FHS: installed software lives in
     └── RELEASE
 
 <etc_root>/<instance>/
-├── .env                        (written by the admin)
-├── pgpass                      (written by the admin: database passwords, see 2.8)
+├── .env                        (created by prepare, filled in by the admin)
+├── pgpass                      (created by prepare, filled in by the admin: database passwords, 2.8)
 └── environment                 (proxy variables, if configured)
 
 <var_root>/<instance>/
@@ -110,8 +110,8 @@ Others write these paths:
 
 | Path                                                     | Written by                      |
 |----------------------------------------------------------|---------------------------------|
-| `<etc_root>/<instance>/.env`                             | the admin                       |
-| `<etc_root>/<instance>/pgpass`                           | the admin (2.8)                 |
+| `<etc_root>/<instance>/.env`                             | the admin (created by `prepare`) |
+| `<etc_root>/<instance>/pgpass`                           | the admin (created by `prepare`, 2.8) |
 | `/etc/systemd/system/<target>.wants/<unit>@<instance>.*` | `systemctl enable`              |
 | `/etc/systemd/system/<unit>@<instance>.<type>.d/*.conf`  | the admin (`systemctl edit`)    |
 | `/run/<instance>/<instance>.sock`                        | systemd (`RuntimeDirectory=%i`) |
@@ -346,9 +346,9 @@ owner role, the role the app itself uses. So a command for one instance can
 reach only that instance's databases: even a mistake, such as a staging
 `.env` that names production's database, ends at the login.
 
-- **Credentials:** the admin writes `<etc_root>/<instance>/pgpass`, a libpq
-  password file owned by root with mode `0600`, with one line per database
-  of the instance:
+- **Credentials:** `<etc_root>/<instance>/pgpass`, a libpq password file
+  that `prepare` creates (root, mode `0600`) and the admin fills in, with one
+  line per database of the instance:
 
   ```
   localhost:5432:<database>:<owner role>:<password>
@@ -364,7 +364,8 @@ reach only that instance's databases: even a mistake, such as a staging
 - **Two sources must agree:** the database inventory (from the app's
   settings, 2.7) names the databases, and `pgpass` holds credentials only for
   the instance's own. A database in the inventory without a working `pgpass`
-  login is refused while planning.
+  login is refused while planning, as is a `pgpass` whose mode lets others
+  read it (libpq would ignore it); `prepare` corrects the mode.
 - **What the owner can do:** dump its database; read its size and installed
   extensions; drop what it owns (`DROP OWNED BY <owner>`) and restore a dump
   as itself. It cannot create or drop databases, roles or extensions; these
@@ -393,10 +394,16 @@ This section follows the order of a first deployment. Each step is a command
 - It creates the missing `<var_root>/<instance>/<var_dirs>/` and sets group
   `<user>`, `g+rwx`, `o-rwx` on the directories themselves, not on their
   contents.
+- It creates `<etc_root>/<instance>/.env` and `<etc_root>/<instance>/pgpass`
+  if they are missing, each with a comment header only, and sets their
+  rights every time: `.env` `root:<user>` `0640` (the app reads it, no one
+  else), `pgpass` `root:root` `0600` (libpq ignores a password file that
+  others can read). It never changes their contents.
 
 `prepare` can be run any number of times. It never writes unit files or nginx
-files. The admin writes `.env` and `pgpass` (2.8) and creates the PostgreSQL
-role, the database and its extensions, e.g.:
+files. The admin fills in `.env` and `pgpass` (2.8), e.g. with `sudoedit`,
+which keeps their rights, and creates the PostgreSQL role, the database and
+its extensions, e.g.:
 
 ```sh
 sudo -u postgres createuser --pwprompt <owner>
@@ -648,7 +655,7 @@ The transport is the only part that knows how the target is reached. With
   `shlex.quote`.
 - Besides plain commands, it uses only: a preflight block at the start, a
   `trap … EXIT` for undo (both derived, see 4.4), `if ! …; then …; exit 1; fi`
-  for a fallback, `[ -e … ] || …`, pipelines, and here-documents with a quoted
+  for a fallback, `[ -e … ] || …` (or `sudo test -e … || …`), pipelines, and here-documents with a quoted
   delimiter for file contents.
 - Each command states its user: root as `sudo <cmd>`, other users as
   `sudo -u <user> env … <cmd>`, and no prefix only for commands that need no

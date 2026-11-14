@@ -60,12 +60,24 @@ def units_by_kind(c: Config, instance: str, units):
     return main, timers, services
 
 
+ENV_HEADER = """\
+# The app's settings for instance {instance}, KEY=value per line.
+# Written by the admin; sepideploy prepare only creates this file and keeps it
+# root-owned and readable by the app's group (0640)."""
+
+PGPASS_HEADER = """\
+# Database credentials of instance {instance} for sepideploy (SPEC 2.8): it
+# dumps and restores each database as its owner, one line per database:
+# localhost:5432:<database>:<owner role>:<password>
+# Root only (0600): libpq ignores the file if anyone else can read it."""
+
+
 @dataclass(frozen=True)
 class PrepareDirectories(Action):
     instance: str
 
     def summary(self):
-        return "prepare instance directories"
+        return "prepare instance directories, .env and pgpass"
 
     def render(self, c):
         i = self.instance
@@ -86,6 +98,13 @@ class PrepareDirectories(Action):
             path = f"{c.instance_dir(i)}/{d}"
             lines += [sh(["mkdir", "-p", path]), sh(["chown", f"{c.user}:{c.user}", path]),
                       sh(["chmod", "g+rwx,o-rwx", path])]
+        # The admin's files (3.1): created if missing, never overwritten; their rights always set.
+        for path, owner, mode, header in ((f"{etc}/.env", f"root:{c.user}", "0640", ENV_HEADER),
+                                          (c.pgpass(i), "root:root", "0600", PGPASS_HEADER)):
+            create = write_file(path, header.format(instance=i), mode)
+            # `sudo test`: the ssh user cannot look into the etc directory (o-rwx)
+            lines += [f"{sh(['test', '-e', path])} || {create[0]}", *create[1:],
+                      sh(["chown", owner, path]), sh(["chmod", mode, path])]
         return lines
 
 
