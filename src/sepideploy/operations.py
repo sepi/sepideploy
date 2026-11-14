@@ -29,15 +29,17 @@ def timestamp(now: _dt.datetime | None = None) -> str:
 
 # ---------------------------------------------------------------- probes per command
 
-def probe_install(c: Config) -> list[P.Query]:
-    return [P.Python(), P.Releases(), P.Instances(), P.AllUnitStates()]
+def standard_probe(c: Config, x: str | None = None) -> list[P.Query]:
+    """Everything cheap about the app, its instances and the host, for every stage (4.2)."""
+    queries: list[P.Query] = [P.Python(), P.Releases(), P.Instances(extra=x), P.Units(extra=x),
+                              P.AnyDatabases(), P.Cluster(), P.Incoming()]
+    return queries + ([P.Sizes(x)] if x else [])
 
 
-def probe_instance(c: Config, x: str, release: str | None) -> list[P.Query]:
+def manage_queries(c: Config, x: str, release: str | None) -> list[P.Query]:
+    """The expensive queries (each starts Django), requested by the operations that need them."""
     path = c.release_dir(release) if release else f"{c.instance_dir(x)}/current-release"
-    queries: list[P.Query] = [P.Releases(), P.Instances(extra=x), P.AnyDatabases(),
-                              P.UnitStates(x, release), P.Nginx(x), P.Cluster(), P.Snapshots(x),
-                              P.Sizes(x)]
+    queries: list[P.Query] = []
     if release:
         queries += [P.Manage(x, path, "databases", ("shell", "-c", P.DATABASES_CODE)),
                     P.Manage(x, path, "check", ("check",)),
@@ -46,8 +48,16 @@ def probe_instance(c: Config, x: str, release: str | None) -> list[P.Query]:
     return queries
 
 
-def probe_cleanup(c: Config, instances: list[str]) -> list[P.Query]:
-    return [P.Releases(), P.Instances(), P.Incoming()] + [P.Snapshots(x) for x in instances]
+def probe_install(c: Config) -> list[P.Query]:
+    return standard_probe(c)
+
+
+def probe_instance(c: Config, x: str, release: str | None) -> list[P.Query]:
+    return standard_probe(c, x) + manage_queries(c, x, release)
+
+
+def probe_cleanup(c: Config, instances: list[str] | None = None) -> list[P.Query]:
+    return standard_probe(c)
 
 
 # ---------------------------------------------------------------- prepare

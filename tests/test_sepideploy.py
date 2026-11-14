@@ -7,6 +7,7 @@ parses the scripts.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import re
 import subprocess
@@ -67,20 +68,20 @@ def probe_output(*, current=None, previous=None, units_file=None, unit_states=No
         lines.append(f"unit\t{name}\t{enabled}\t{active}")
     for flag, on in (("server_block", server_block), ("snippet", snippet), ("include", include)):
         if on:
-            lines.append(f"nginx.{flag}\t{X}")
+            lines.append(f"instance.{flag}\t{X}")
     if manage:
         lines += [f"manage\tdatabases\t0\t{b64('some warning' + chr(10) + DATABASES_OUT)}",
                   f"manage\tcheck\t0\t{b64('System check identified no issues')}",
                   f"manage\tmigrate_plan\t0\t{b64(migrate_plan)}",
                   f"manage\tcommands\t0\t{b64('check' + chr(10) + 'post_restore')}"]
-    lines += ["pg.db\tmyapp_staging\t1000000", "pg.role\tmyapp_staging", "pg.extension\tmyapp_staging\tpostgis",
-              "size.du\t500000", f"size.df\t{C.var_root}\t99999999999"]
+    lines += ["db\tmyapp_staging\t1000000", "role\tmyapp_staging", "extension\tmyapp_staging\tpostgis",
+              "du\t500000", f"df\t{C.var_root}\t99999999999"]
     for sid, rec in (snapshots or {}).items():
-        lines.append(f"snapshot\t{X}\t{sid}\t1500000\t{b64(json.dumps(rec))}")
+        lines.append(f"instance.snapshot\t{X}\t{sid}\t1500000\t{b64(json.dumps(rec))}")
     return "\n".join(lines) + "\n"
 
 
-QUERIES = [P.Python(), *O.probe_instance(C, X, "v2-py311"), P.AllUnitStates()]
+QUERIES = O.probe_instance(C, X, "v2-py311")
 
 
 def state(**kw) -> P.State:
@@ -182,7 +183,7 @@ class ProbeTest(unittest.TestCase):
 
     def all_queries(self):
         return (O.probe_instance(C, X, "v2-py311") + O.probe_instance(C, X, None)
-                + O.probe_install(C) + O.probe_cleanup(C, [X]) + [P.UnitStates(X)])
+                + O.probe_install(C) + O.probe_cleanup(C, [X]))
 
     def test_probe_scripts_parse_as_bash(self):
         text = render.probe(self.all_queries(), C)
@@ -231,8 +232,13 @@ class ProbeTest(unittest.TestCase):
             (inst / "databases").write_text(json.dumps([PG_DB]))
             Path(c.incoming_dir("v3-py311")).mkdir(parents=True)
             queries = [P.Releases(), P.Instances(), P.AnyDatabases(), P.Incoming()]
+            fakebin = Path(d, "bin")                    # a sudo that refuses: never the real one
+            fakebin.mkdir()
+            Path(fakebin, "sudo").write_text("#!/bin/sh\nexit 1\n")
+            Path(fakebin, "sudo").chmod(0o755)
+            env = {"PATH": f"{fakebin}:/usr/bin:/bin"}
             out = subprocess.run(["bash", "-s"], input=render.probe(queries, c), text=True,
-                                 capture_output=True, cwd=d).stdout
+                                 capture_output=True, cwd=d, env=env).stdout
             st = P.parse(out, queries, c)
             self.assertEqual(st.releases["v2-py311"]["sha"], "x")
             self.assertIsNone(st.releases["broken"])
@@ -420,6 +426,92 @@ class CleanupTest(unittest.TestCase):
         snaps = {a.id for a in of(plan, A.RemoveSnapshot)}
         self.assertEqual(len(snaps), 2)
         self.assertNotIn("20260101T000000Z-manual", snaps)
+
+
+STATE_FIELDS = {f.name for f in dataclasses.fields(P.State)}
+INSTANCE_FIELDS = {f.name for f in dataclasses.fields(P.Instance)} - {"name"}
+
+
+def recording(st: P.State, read: set[str]) -> P.State:
+    """A copy of `st` that records which State and Instance fields are read."""
+
+    class RecInstance(P.Instance):
+        def __getattribute__(self, n):
+            if n in INSTANCE_FIELDS:
+                read.add(f"instance.{n}")
+            return super().__getattribute__(n)
+
+    class RecState(P.State):
+        def __getattribute__(self, n):
+            if n in STATE_FIELDS:
+                read.add(n)
+            return super().__getattribute__(n)
+
+        def instance(self, name):
+            insts = super().__getattribute__("instances")
+            i = insts.get(name)
+            if not isinstance(i, RecInstance):
+                i = RecInstance(**dataclasses.asdict(i)) if i else RecInstance(name)
+                if i.snapshots:
+                    i.snapshots = {k: P.Snapshot(**v) for k, v in i.snapshots.items()}
+                insts[name] = i
+            return i
+
+    rs = RecState(**{f: getattr(st, f) for f in STATE_FIELDS})
+    for name in list(st.instances):
+        rs.instance(name)
+    return rs
+
+
+class ProbeCoverageTest(unittest.TestCase):
+    """No operation reads state that the queries of its stage do not provide (4.2)."""
+
+    def check(self, queries, plan_fn, **state_kw):
+        read: set[str] = set()
+        plan = plan_fn(recording(state(**state_kw), read))      # a refusal would hide reads
+        self.assertTrue(plan.actions, "scenario plans nothing")
+        provided = set().union(*(q.provides(C) for q in queries))
+        self.assertEqual(read - provided, set(), "read but not probed")
+
+    SECOND = dict(current="v1-py311", previous={"20261101T000000Z": "v0-py311"},
+                  units_file=[MAIN, MAIL_TIMER], databases=[PG_DB], server_block=True, snippet=True,
+                  include=True, unit_states={MAIN: ("enabled", "active")},
+                  snapshots={"20261101T000000Z-pre-v1-py311": {"release": "v1-py311",
+                                                              "databases": [PG_DB]}})
+
+    def test_activate(self):
+        q = O.probe_instance(C, X, "v2-py311")
+        for kw in ({}, self.SECOND):
+            self.check(q, lambda st: O.activate(C, st, X, "v2-py311", ts=TS), **kw)
+
+    ROLLBACK = {**SECOND, "current": "v2-py311", "previous": {"20261101T000000Z": "v1-py311"}}
+
+    def test_rollback(self):
+        q = O.probe_instance(C, X, None)
+        self.check(q, lambda st: O.rollback(C, st, X, ts=TS), **self.ROLLBACK)
+        self.check(q, lambda st: O.rollback(C, st, X, with_restore=True, ts=TS), **self.ROLLBACK)
+
+    def test_snapshot_and_restore(self):
+        q = O.probe_instance(C, X, None)
+        self.check(q, lambda st: O.snapshot(C, st, X, stop=True, ts=TS), **self.SECOND)
+        self.check(q, lambda st: O.restore(C, st, X, "20261101T000000Z-pre-v1-py311", relink=True, ts=TS),
+                   **self.SECOND)
+
+    def test_install(self):
+        built = InstallTest().build()
+        q = O.probe_install(C)
+        for rid in ("v1-py311", "v3-py311"):                     # overwrite a linked release / a new one
+            self.check(q, lambda st: O.install(C, st, built, overwrite=True, release_id=rid,
+                                               sha="b" * 40, dirty=False, ts=TS), **self.SECOND)
+
+    def test_cleanup(self):
+        many = {**self.SECOND, "releases": ("v1-py311", "v2-py311", "v3-py311", "v4-py311", "v5-py311")}
+        self.check(O.probe_cleanup(C), lambda st: O.cleanup(C, st), **many)
+
+    def test_a_missing_query_is_caught(self):
+        q = [x for x in O.probe_instance(C, X, None) if not isinstance(x, P.Units)]
+        with self.assertRaises(AssertionError):
+            self.check(q, lambda st: O.rollback(C, st, X, ts=TS), **self.ROLLBACK)
 
 
 class StageTimestampTest(unittest.TestCase):
