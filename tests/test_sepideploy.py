@@ -748,6 +748,33 @@ class FormatPlanTest(unittest.TestCase):
         self.assertFalse(use_color("auto", io.StringIO()))
 
 
+class WithoutWheelTest(unittest.TestCase):
+    OUTPUT = ("ERROR: Ignored the following yanked versions: 2.0b1, 2.0.0, 2.0.1\n"
+              "ERROR: Could not find a version that satisfies the requirement svglib==1.5.1 "
+              "(from versions: 0.9.0b0, 1.6.0, 2.0.2)\n"
+              "ERROR: No matching distribution found for svglib==1.5.1\n")
+
+    def test_names_the_pending_requirement(self):
+        from sepideploy.build import without_wheel
+        pending = ["django==6.0.2", "svglib==1.5.1", "tinycss2==1.4.0"]
+        self.assertEqual(without_wheel(self.OUTPUT, pending), "svglib==1.5.1")
+
+    def test_other_failures_are_not_guessed(self):
+        from sepideploy.build import without_wheel
+        self.assertIsNone(without_wheel("ERROR: THESE PACKAGES DO NOT MATCH THE HASHES", ["svglib==1.5.1"]))
+        self.assertIsNone(without_wheel(self.OUTPUT, ["django==6.0.2"]))
+
+    def test_not_pure_says_what_to_do(self):
+        from sepideploy.build import not_pure_message
+        text = not_pure_message("lxml-5.0-cp314-cp314-linux_x86_64.whl", "lxml==5.0", "3.11", "x86_64")
+        self.assertIn("pin a version of lxml that publishes a wheel for cp311/x86_64", text)
+        self.assertIn("venv on Python 3.11", text)
+
+    def test_names_are_normalized(self):
+        from sepideploy.build import requirement_name
+        self.assertEqual(requirement_name('Foo_Bar.baz[x]==1.0 ; python_version > "3"'), "foo-bar-baz")
+
+
 class RenderTest(unittest.TestCase):
     def test_sh(self):
         self.assertEqual(render.sh(["ls", "a b"]), "sudo ls 'a b'")

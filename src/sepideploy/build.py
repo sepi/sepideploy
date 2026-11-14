@@ -126,6 +126,32 @@ def _run(cmd: list[str], cwd: Path) -> None:
         raise BuildError(str(e)) from None
 
 
+def requirement_name(req: str) -> str:
+    """`Foo_Bar[x]==1.0 ; python_version>"3"` → `foo-bar` (PEP 503 normalized)."""
+    return re.sub(r"[-_.]+", "-", re.split(r"[\s\[=<>!~;@]", req.strip(), maxsplit=1)[0]).lower()
+
+
+def without_wheel(output: str, pending: list[str]) -> str | None:
+    """The requirement that pip found no wheel for ("No matching distribution found for X")."""
+    m = re.search(r"No matching distribution found for (\S+)", output)
+    if not m:
+        return None
+    name = requirement_name(m.group(1))
+    return next((r for r in pending if requirement_name(r) == name), None)
+
+
+def not_pure_message(wheel: str, req: str, python: str, machine: str) -> str:
+    """Case 3 of 3.2: a package without a wheel for the server that compiles code."""
+    tag = f"cp{python.replace('.', '')}/{machine}"
+    local = f"{sys.version_info[0]}.{sys.version_info[1]}"
+    return (f"{wheel} was built locally but is not pure Python, so it runs only here "
+            f"(Python {local}), not on the server ({tag}).\n"
+            f"  Either pin a version of {requirement_name(req)} that publishes a wheel for {tag} "
+            f"(or one of the packages requiring it, if that is what pins it),\n"
+            f"  or run sepideploy from a venv on Python {python}, so that the local build is for "
+            f"the server's Python (e.g. `uv venv --python {python}`).")
+
+
 def build(c: Config, rid: ReleaseId, server: tuple[str, str, str, str], workdir: Path) -> Build:
     major, minor, machine, glibc = server
     out = Path(c.project_dir) / "dist" / "releases" / rid.id
@@ -143,28 +169,34 @@ def build(c: Config, rid: ReleaseId, server: tuple[str, str, str, str], workdir:
     version = app_wheels[0].split("-")[1]
 
     index, direct = split_requirements((workdir / "requirements.txt").read_text())
-    if index:
-        reqs = out / "requirements-index.txt"
-        reqs.write_text("\n".join(index) + "\n")
-        cmd = [py, "-m", "pip", "download", "--no-deps", "--only-binary=:all:",
-               "--python-version", f"{major}{minor}", "--implementation", "cp",
-               "--abi", f"cp{major}{minor}", "--abi", "abi3", "--abi", "none"]
-        for p in manylinux_platforms(machine, glibc):
-            cmd += ["--platform", p]
-        cmd += [*c.extra_pip_args, "-r", str(reqs), "-d", str(out)]
+    pending, local = list(index), []
+    cmd = [py, "-m", "pip", "download", "--no-deps", "--only-binary=:all:",
+           "--python-version", f"{major}{minor}", "--implementation", "cp",
+           "--abi", f"cp{major}{minor}", "--abi", "abi3", "--abi", "none"]
+    for p in manylinux_platforms(machine, glibc):
+        cmd += ["--platform", p]
+    reqs = out / "requirements-index.txt"
+    while pending:
+        # Wheels for the server; a package without one is built locally instead (3.2).
+        reqs.write_text("\n".join(pending) + "\n")
         try:
-            _run(cmd, workdir)
-        except BuildError as e:
-            raise BuildError(f"{e}\n  a pinned package has no wheel for cp{major}{minor}/{machine}; "
-                             "pip's output above names it") from None
-        reqs.unlink()
-    for req in direct:
+            LocalCommand(tuple([*cmd, *c.extra_pip_args, "-r", str(reqs), "-d", str(out)]), str(workdir)).run()
+            break
+        except LocalError as e:
+            req = without_wheel(e.output, pending)
+            if req is None:
+                raise BuildError(str(e)) from None
+            print(f"  {req} has no wheel for cp{major}{minor}/{machine}: building it locally", flush=True)
+            pending.remove(req)
+            local.append(req)
+    reqs.unlink(missing_ok=True)
+    for req in local + direct:
         before = {p.name for p in out.glob("*.whl")}
         _run([py, "-m", "pip", "wheel", "--no-deps", *c.extra_pip_args, req, "-w", str(out)], workdir)
         new = sorted({p.name for p in out.glob("*.whl")} - before)
         for w in new:
             if not w.endswith("-none-any.whl"):
-                raise BuildError(f"{w} was built locally but is not pure Python")
+                raise BuildError(not_pure_message(w, req, f"{major}.{minor}", machine))
 
     units_dir = out / "units"
     units_dir.mkdir()

@@ -373,9 +373,11 @@ for it:
      app's wheel;
    - it collects a wheel for every entry of `requirements.txt`: wheels that
      exist for the server's Python version and platform are downloaded;
-     others, such as git dependencies, are built locally, which works for
-     pure-Python packages and, for compiled ones, only if the local Python
-     version and platform match the server's;
+     others, such as git dependencies and packages published only as
+     source (named by pip's "No matching distribution found"), are built
+     locally, and the build refuses those that do not come out pure Python,
+     naming the two ways out: a version with a wheel for the server, or
+     running sepideploy from a venv on the server's Python version;
    - it copies the unit templates and `nginx.conf`, and refuses other files
      named `*@.service` or `*@.timer` and placeholders other than
      `@instance@`;
