@@ -117,10 +117,34 @@ def execute(ctx: Context, name: str, text: str, uploads: list[LocalCommand]) -> 
 
 # ---------------------------------------------------------------- output
 
+def format_plan(plan: A.Plan) -> list[str]:
+    """The plan as shown before it runs: actions, the downtime window, then the notes.
+
+    •  an action           !  a destructive action
+    ┌ │ └  stop to start: the instance is down, nginx shows the maintenance page
+    """
+    lines, down = [], False
+    for a in plan.actions:
+        mark = "!" if a.destructive else "•"
+        if isinstance(a, A.StopInstance):
+            prefix, down = "┌ ", True
+        elif isinstance(a, A.StartInstance) and down:
+            prefix, down = "└ ", False
+        else:
+            prefix = ("│ " if down else "") + mark + " "
+        tag = "  [runs app code]" if a.runs_app_code else ""
+        lines.append(f"  {prefix}{a.summary()}{tag}")
+    if plan.destructive:
+        lines.append("  (! destroys data that no snapshot of this plan keeps)")
+    if plan.notes:
+        lines += ["", "  notes:"] + [f"  - {n}" for n in plan.notes]
+    return lines
+
+
 def print_summary(stage: Stage, plan: A.Plan) -> None:
     print(f"{stage.command} {stage.instance}")
-    for line in plan.summary():
-        print("  " + line)
+    for line in format_plan(plan):
+        print(line)
 
 
 def print_uploads(uploads: list[LocalCommand]) -> None:
@@ -230,7 +254,7 @@ def cmd_update(ctx, x, args):
 
 
 def cmd_restart(ctx, x, args):
-    run_stage(ctx, Stage("restart", x, [], lambda st, b, ts: A.Plan([A.RestartService(x)])))
+    run_stage(ctx, Stage("restart", x, [], lambda st, b, ts: A.Plan([A.RestartInstance(x)])))
 
 
 def cmd_status(ctx, x, args):
@@ -302,7 +326,7 @@ def cmd_upload_snapshot(ctx, x, args):
     def plan(st, b, ts):
         if sid in st.instance(x).snapshots:
             raise O.Refused(f"snapshot {sid} exists already")
-        return A.Plan([A.ExtractSnapshot(x, sid)], uploads=[(str(path), f"{c.snapshots_dir(x)}/{sid}.tar")])
+        return A.Plan([A.UnpackSnapshot(x, sid)], uploads=[(str(path), f"{c.snapshots_dir(x)}/{sid}.tar")])
 
     run_stage(ctx, Stage("upload-snapshot", x, [P.Snapshots(x)], plan))
 

@@ -93,7 +93,7 @@ def install(c: Config, st: P.State, build: Build | None, *, overwrite: bool,
         if units:
             stops.append(A.StopInstance(x, units))
     acts += stops
-    acts.append(A.CreateRelease(release_id, build.wheels, st.python_version, record,
+    acts.append(A.InstallRelease(release_id, build.wheels, st.python_version, record,
                                 remove_incomplete=existing is None, overwrite=replacing,
                                 has_nginx=build.has_nginx, build_size=build.size))
     for s in stops:
@@ -183,7 +183,7 @@ def start_action(c: Config, st: P.State, x: str, unit_names) -> A.StartInstance:
 
 def switch_actions(c: Config, st: P.State, x: str, to: str, ts: str,
                    notes: list[str]) -> tuple[list[A.Action], tuple[str, ...]]:
-    """SwitchRelease, ReplaceUnits and the nginx snippet (3.3 step 6). Returns (actions, new units)."""
+    """SwitchRelease, UpdateUnits and the nginx snippet (3.3 step 6). Returns (actions, new units)."""
     inst = st.instance(x)
     templates = tuple(sorted(st.release_units.get(to, [])))
     new = tuple(A.instance_unit(t, x) for t in templates)
@@ -201,10 +201,10 @@ def switch_actions(c: Config, st: P.State, x: str, to: str, ts: str,
         elif n.endswith(".timer") and n not in old and state != "disabled":
             new_timers.append(n)
     acts: list[A.Action] = [A.SwitchRelease(x, inst.current, to, ts),
-                            A.ReplaceUnits(x, to, old, templates, disable, tuple(enable))]
+                            A.UpdateUnits(x, to, old, templates, disable, tuple(enable))]
     if to in st.release_nginx:
         content = st.release_nginx[to].replace("@instance@", x)
-        acts.append(A.NginxSnippet(x, to, content, inst.snippet, not inst.server_block))
+        acts.append(A.NginxConfig(x, to, content, inst.snippet, not inst.server_block))
         if inst.server_block and not inst.include:
             notes.append(f"warning: {c.site_available(x)} does not include {c.snippet(x)}")
     for t in new_timers:
@@ -240,9 +240,9 @@ def activate(c: Config, st: P.State, x: str, release: str, ts: str | None = None
                         and "No planned migration" not in l)
     if release in st.release_nginx:
         content = st.release_nginx[release].replace("@instance@", x)
-        acts.append(A.NginxSnippet(x, release, content, inst.snippet, not inst.server_block, test_only=True))
+        acts.append(A.NginxConfig(x, release, content, inst.snippet, not inst.server_block, test_only=True))
     if django:
-        acts.append(A.WriteDatabases(x, dbs))
+        acts.append(A.SaveDatabaseInventory(x, dbs))
     templates = st.release_units.get(release, [])
     active = active_units(c, st, x, tuple(A.instance_unit(t, x) for t in templates))
     if active:
@@ -253,13 +253,13 @@ def activate(c: Config, st: P.State, x: str, release: str, ts: str | None = None
         restore = A.RestoreSnapshot(x, f"{c.snapshots_dir(x)}/{snap.id}",
                                     tuple({**d, "extensions": st.extensions.get(d["name"], [])}
                                           for d in pg(dbs)), snap.estimated_size)
-        acts.append(A.Migrate(x, release, pending, (restore,)))
+        acts.append(A.MigrateDatabase(x, release, pending, (restore,)))
     switch, new = switch_actions(c, st, x, release, ts, notes)
     acts += switch
     acts.append(start_action(c, st, x, new))
     if active:
         notes.insert(0, f"downtime: snapshot (≈{A.human(snap.estimated_size)}), "
-                        f"{len(pending)} migrations, start")
+                        f"{len(pending)} migration{'' if len(pending) == 1 else 's'}, start")
     return A.Plan(acts, notes=notes)
 
 
@@ -291,7 +291,7 @@ def restore_actions(c: Config, st: P.State, x: str, source: str, sid: str,
     acts.append(A.RestoreSnapshot(x, f"{c.snapshots_dir(source)}/{sid}", tuple(restore_dbs), snap.size))
     target_release = rel if relink else inst.current
     if target_release and "post_restore" in st.manage.get("commands", (1, ""))[1].split():
-        acts.append(A.PostRestore(x, target_release, source))
+        acts.append(A.AdaptRestoredData(x, target_release, source))
     units = inst.units
     if relink and rel != inst.current:
         switch, units = switch_actions(c, st, x, rel, ts, notes)
@@ -348,15 +348,15 @@ def cleanup(c: Config, st: P.State) -> A.Plan:
     newest = sorted(complete, key=lambda r: complete[r].get("installed", ""), reverse=True)
     keep = set(newest[: c.keep_releases]) | linked
     acts: list[A.Action] = [
-        A.RemovePaths((c.release_dir(r),), f"release {r} ({'incomplete' if st.releases[r] is None else 'unused'})")
+        A.Delete((c.release_dir(r),), f"release {r} ({'incomplete' if st.releases[r] is None else 'unused'})")
         for r in sorted(st.releases) if r not in keep]
     for inst in st.instances.values():
         auto = sorted(s for s in inst.snapshots if "-pre-" in s)
         for sid in auto[: max(0, len(auto) - c.keep_snapshots)]:
-            acts.append(A.RemovePaths((f"{c.snapshots_dir(inst.name)}/{sid}",),
+            acts.append(A.Delete((f"{c.snapshots_dir(inst.name)}/{sid}",),
                                       f"snapshot {inst.name}/{sid} (beyond keep_snapshots)"))
     if st.incoming:
-        acts.append(A.RemovePaths(tuple(st.incoming), f"{len(st.incoming)} upload leftovers in incoming/",
+        acts.append(A.Delete(tuple(st.incoming), f"upload leftovers in incoming/ ({len(st.incoming)})",
                                   is_destructive=False))
     return A.Plan(acts, notes=[] if acts else ["nothing to clean up"])
 
@@ -374,7 +374,7 @@ def invariant_violations(c: Config, plan: A.Plan) -> list[str]:
             stopped.discard(a.instance)
         elif isinstance(a, A.TakeSnapshot):
             snapshotted.add(a.instance)
-        elif isinstance(a, (A.RestoreSnapshot, A.Migrate)):
+        elif isinstance(a, (A.RestoreSnapshot, A.MigrateDatabase)):
             if a.instance not in snapshotted:
                 problems.append(f"{type(a).__name__}({a.instance}) without a snapshot")
         for p in script_paths(a.render(c)):

@@ -255,17 +255,17 @@ class ActivateTest(unittest.TestCase):
     def test_first_activation(self):
         plan = O.activate(C, state(), X, "v2-py311", ts=TS)
         kinds = [type(a).__name__ for a in plan.actions]
-        self.assertEqual(kinds, ["NginxSnippet", "WriteDatabases", "TakeSnapshot", "Migrate",
-                                 "SwitchRelease", "ReplaceUnits", "NginxSnippet", "StartInstance"])
-        test, write = of(plan, A.NginxSnippet)
+        self.assertEqual(kinds, ["NginxConfig", "SaveDatabaseInventory", "TakeSnapshot", "MigrateDatabase",
+                                 "SwitchRelease", "UpdateUnits", "NginxConfig", "StartInstance"])
+        test, write = of(plan, A.NginxConfig)
         self.assertTrue(test.test_only and not write.test_only)
-        units = of(plan, A.ReplaceUnits)[0]
+        units = of(plan, A.UpdateUnits)[0]
         self.assertEqual(units.enable, (MAIN,))                     # timers stay off
         self.assertIsNone(of(plan, A.SwitchRelease)[0].from_)
         self.assertTrue(write.create_server_block)
         self.assertTrue(any("timer not enabled" in n and MAIL_TIMER in n for n in plan.notes))
         self.assertEqual(of(plan, A.StartInstance)[0].units, (MAIN,))
-        self.assertEqual(of(plan, A.Migrate)[0].pending, ("alerts.0012_x",))
+        self.assertEqual(of(plan, A.MigrateDatabase)[0].pending, ("alerts.0012_x",))
         self.assertEqual(O.invariant_violations(C, plan), [])
 
     def test_second_activation_keeps_admin_choices(self):
@@ -278,7 +278,7 @@ class ActivateTest(unittest.TestCase):
         plan = O.activate(C, st, X, "v2-py311", ts=TS)
         stop = of(plan, A.StopInstance)[0]
         self.assertEqual(set(stop.units), {MAIN, SYNC_TIMER})
-        rep = of(plan, A.ReplaceUnits)[0]
+        rep = of(plan, A.UpdateUnits)[0]
         self.assertEqual(set(rep.enable), {MAIN, SYNC_TIMER})
         self.assertNotIn(MAIL_TIMER, rep.enable)
         self.assertEqual(of(plan, A.StartInstance)[0].units, (MAIN, SYNC_TIMER))
@@ -286,14 +286,14 @@ class ActivateTest(unittest.TestCase):
         self.assertEqual(snap.id, f"{TS}-pre-v2-py311")
         self.assertEqual(snap.link_dest, "20261101T000000Z-pre-v1-py311")
         self.assertEqual(of(plan, A.SwitchRelease)[0].from_, "v1-py311")
-        self.assertFalse(of(plan, A.NginxSnippet)[-1].create_server_block)
+        self.assertFalse(of(plan, A.NginxConfig)[-1].create_server_block)
         self.assertTrue(any(n.startswith("downtime") for n in plan.notes))
         self.assertEqual(O.invariant_violations(C, plan), [])
 
     def test_masked_unit_is_not_touched(self):
         st = state(current="v1-py311", units_file=[MAIN, MAIL_TIMER],
                    unit_states={MAIN: ("enabled", "active"), MAIL_TIMER: ("masked", "inactive")})
-        rep = of(O.activate(C, st, X, "v2-py311", ts=TS), A.ReplaceUnits)[0]
+        rep = of(O.activate(C, st, X, "v2-py311", ts=TS), A.UpdateUnits)[0]
         self.assertNotIn(MAIL_TIMER, rep.disable)
         self.assertNotIn(MAIL_TIMER, rep.enable)
 
@@ -351,7 +351,7 @@ class InstallTest(unittest.TestCase):
     def test_new_release(self):
         st = state(releases=("v1-py311",))
         plan = O.install(C, st, self.build(), overwrite=False, release_id="v2-py311", sha="b" * 40, dirty=False)
-        create = of(plan, A.CreateRelease)[0]
+        create = of(plan, A.InstallRelease)[0]
         self.assertFalse(create.destructive)
         self.assertEqual(plan.uploads, [("/tmp/dist/releases/v2-py311", C.incoming_dir("v2-py311"))])
         text = render.script(["t"], plan.actions, C)
@@ -367,7 +367,7 @@ class InstallTest(unittest.TestCase):
         plan = O.install(C, st, self.build(), overwrite=True, release_id="v2-py311", sha="b" * 40, dirty=False)
         self.assertTrue(plan.destructive)
         self.assertEqual(of(plan, A.StopInstance)[0].units, (MAIN,))   # the running instance is stopped
-        self.assertEqual([type(a).__name__ for a in plan.actions], ["StopInstance", "CreateRelease", "StartInstance"])
+        self.assertEqual([type(a).__name__ for a in plan.actions], ["StopInstance", "InstallRelease", "StartInstance"])
         text = render.script(["t"], plan.actions, C)
         self.assertIn(".old", text)
         self.assertTrue(bash_syntax_ok(text))
@@ -423,7 +423,7 @@ class CleanupTest(unittest.TestCase):
             st.instance(X).snapshots[f"2026010{i:02d}T000000Z-pre-x"] = P.Snapshot("", 0, None)
         st.instance(X).snapshots["20260101T000000Z-manual"] = P.Snapshot("", 0, None)
         plan = O.cleanup(C, st)
-        removed = {p for a in of(plan, A.RemovePaths) for p in a.paths}
+        removed = {p for a in of(plan, A.Delete) for p in a.paths}
         self.assertEqual({p for p in removed if "/releases/" in p},
                          {C.release_dir("r2"), C.release_dir("broken")})
         snaps = {p for p in removed if "/snapshots/" in p}
@@ -547,8 +547,30 @@ class StageTimestampTest(unittest.TestCase):
 
 class PathsTest(unittest.TestCase):
     def test_paths_outside_roots_are_found(self):
-        plan = A.Plan([A.RemovePaths(("/home/someone/data",), "a path outside the roots")])
+        plan = A.Plan([A.Delete(("/home/someone/data",), "a path outside the roots")])
         self.assertEqual(len(O.invariant_violations(C, plan)), 1)
+
+
+class FormatPlanTest(unittest.TestCase):
+    def test_downtime_window_marks_and_notes(self):
+        from sepideploy.cli import format_plan
+        st = state(current="v1-py311", units_file=[MAIN], databases=[PG_DB], server_block=True,
+                   snippet=True, include=True, unit_states={MAIN: ("enabled", "active")})
+        lines = format_plan(O.activate(C, st, X, "v2-py311", ts=TS))
+        stop = next(i for i, l in enumerate(lines) if "stop instance" in l)
+        start = next(i for i, l in enumerate(lines) if "start instance" in l)
+        self.assertTrue(lines[stop].strip().startswith("┌") and lines[start].strip().startswith("└"))
+        self.assertTrue(all(l.strip().startswith("│") for l in lines[stop + 1:start]))
+        self.assertTrue(lines[0].strip().startswith("•"))
+        self.assertIn("[runs app code]", next(l for l in lines if "migrate database" in l))
+        self.assertIn("  notes:", lines)
+        self.assertLess(start, lines.index("  notes:"))
+
+    def test_destructive_mark(self):
+        from sepideploy.cli import format_plan
+        lines = format_plan(A.Plan([A.Delete(("/usr/local/lib/django/myapp/releases/x",), "release x (unused)")]))
+        self.assertTrue(lines[0].strip().startswith("!"))
+        self.assertIn("destroys data", lines[-1])
 
 
 class RenderTest(unittest.TestCase):
@@ -566,8 +588,8 @@ class RenderTest(unittest.TestCase):
     def test_trap_stack(self):
         acts = [A.StopInstance(X, (MAIN,)), A.SwitchRelease(X, "a", "b", TS), A.StartInstance(X, (MAIN,))]
         text = render.script([], acts, C)
-        self.assertLess(text.index("trap 'sudo systemctl start"), text.index("SwitchRelease"))
-        between = text[text.index("SwitchRelease"):text.index("# StartInstance")]
+        self.assertLess(text.index("trap 'sudo systemctl start"), text.index("# switch release"))
+        between = text[text.index("# switch release"):text.index("# start instance")]
         self.assertIn("trap - EXIT", between)             # cleared before the planned start
 
 

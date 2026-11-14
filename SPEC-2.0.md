@@ -616,27 +616,30 @@ destructive (it can destroy data that no snapshot of this plan keeps), its
 undo (what reverses it if a later step fails), and its requirements (the
 commands and the disk space it needs on the target):
 
-| Action                                                      | Meaning                                                  | Destructive      | Undo                                          |
-|-------------------------------------------------------------|----------------------------------------------------------|------------------|-----------------------------------------------|
-| `PrepareDirectories(instance)`                              | directories and permissions (3.1)                        | no               |                                               |
-| `CreateRelease(release, overwrite, linking_instances)`      | venv, packages, `static`, units, `nginx.conf`, `RELEASE` | with `overwrite` | restore `.old`, start the stopped instances   |
-| `RemoveRelease(release)`                                    | delete a release no instance links                       | yes              |                                               |
-| `WriteDatabases(instance, databases)`                       | the instance's `databases` file                          | no               |                                               |
-| `TestNginxSnippet(instance, release)`                       | `nginx -t` with R's snippet in place                     | no               | restore the previous snippet and server block |
-| `StopInstance(instance, units)`                             | stop the active units                                    | no               | `StartInstance(instance, units)`              |
-| `StartInstance(instance, units)`                            | start the main service and the enabled timers            | no               |                                               |
-| `TakeSnapshot(instance, id, databases, link_dest, release)` | dumps, files, `SNAPSHOT`, `SHA256SUMS`                   | no               |                                               |
-| `RestoreSnapshot(instance, snapshot, source, databases)`    | files and databases from a snapshot (3.5)                | yes              | none; the `pre-restore` snapshot is kept      |
-| `RemoveSnapshot(instance, id)`                              | delete a snapshot                                        | yes              |                                               |
-| `ExtractSnapshot(instance, id)`                             | unpack and verify an uploaded snapshot                   | no               |                                               |
-| `Migrate(instance, release, on_failure)`                    | `migrate`; on failure `on_failure`, then abort           | no               |                                               |
-| `PostRestore(instance, release, source)`                    | `post_restore --source`                                  | no               |                                               |
-| `SwitchRelease(instance, from_, to, timestamp)`             | `previous-release-<ts>` and `current-release`            | no               |                                               |
-| `ReplaceUnits(instance, old, new, enable)`                  | disable, replace, `daemon-reload`, enable                | no               |                                               |
-| `WriteNginxSnippet(instance, release)`                      | the instance's snippet, `nginx -t`, reload               | no               | restore the previous snippet, reload nginx    |
-| `CreateServerBlock(instance, server_name)`                  | the server block and its link                            | no               |                                               |
-| `RestartService(instance)`                                  | `systemctl restart` of the main service                  | no               |                                               |
-| `CleanIncoming(paths)`                                      | delete leftovers in `incoming/`                          | no               |                                               |
+| Action                                                            | Shown as                                                                               | Destructive           | Undo                                                    |
+|-------------------------------------------------------------------|----------------------------------------------------------------------------------------|-----------------------|---------------------------------------------------------|
+| `PrepareDirectories(instance)`                                    | prepare instance directories                                                           | no                    |                                                         |
+| `InstallRelease(release, wheels, overwrite, …)`                   | install release R (n wheels); with `overwrite`: reinstall release R                    | with `overwrite`      | restore `.old`, start the stopped instances             |
+| `Delete(paths, what)`                                             | delete release R (unused), delete snapshot …, delete upload leftovers in incoming/ (n) | yes, except leftovers |                                                         |
+| `SaveDatabaseInventory(instance, databases)`                      | save database inventory (used by snapshots): alias → name                              | no                    |                                                         |
+| `NginxConfig(instance, release, …, test_only)`                    | test nginx config of R; update nginx config of R, reload nginx                         | no                    | restores the previous config itself if `nginx -t` fails |
+| `StopInstance(instance, units)`                                   | stop instance: units                                                                   | no                    | `StartInstance(instance, units)`                        |
+| `StartInstance(instance, units)`                                  | start instance: units                                                                  | no                    |                                                         |
+| `RestartInstance(instance)`                                       | restart instance                                                                       | no                    |                                                         |
+| `TakeSnapshot(instance, id, databases, link_dest, release)`       | take snapshot S (n databases, ≈size)                                                   | no                    |                                                         |
+| `RestoreSnapshot(instance, snapshot, databases)`                  | restore snapshot Y/S                                                                   | yes                   | none; the `pre-restore` snapshot is kept                |
+| `UnpackSnapshot(instance, id)`                                    | unpack uploaded snapshot S                                                             | no                    |                                                         |
+| `MigrateDatabase(instance, release, pending, on_failure)`         | migrate database with R (n pending: …)                                                 | no                    |                                                         |
+| `AdaptRestoredData(instance, release, source)`                    | adapt restored data to this instance (`post_restore --source Y`)                       | no                    |                                                         |
+| `SwitchRelease(instance, from_, to, timestamp)`                   | switch release A → R; switch to release R (first activation)                           | no                    |                                                         |
+| `UpdateUnits(instance, release, old, templates, disable, enable)` | update systemd units (n); enable units                                                 | no                    |                                                         |
+
+The "Shown as" texts are the action's summary: written by hand per action
+type, one line in the plan's summary and in the script, where it heads the
+action's commands. They name the action in plain words and add what matters
+before confirming, such as sizes and pending migrations. The database
+inventory is the instance's `databases` file (2.7): the list of its
+databases that snapshots and restores work on.
 
 From these declarations, the renderer derives:
 
@@ -685,13 +688,13 @@ The operations are written to produce only plans with these properties. The
 tests assert them on the actions of every test scenario (see 7.3):
 
 - Every `StopInstance(X)` is followed by a `StartInstance(X)`.
-- `RestoreSnapshot(X)` and `Migrate(X)` come after a `TakeSnapshot(X)` in the
+- `RestoreSnapshot(X)` and `MigrateDatabase(X)` come after a `TakeSnapshot(X)` in the
   same stage, and while X is stopped.
 - Every path in an action is below one of the six roots.
-- Only `SwitchRelease`, `ReplaceUnits`, `WriteNginxSnippet` and
-  `CreateServerBlock` change release links, unit files and nginx files, and
+- Only `SwitchRelease`, `UpdateUnits` and `NginxConfig` change release links,
+  unit files and nginx files, and
   only within `activate`, `rollback` and `restore --relink`.
-- No `RemoveRelease` targets a release that an instance links as
+- No `Delete` targets a release that an instance links as
   `current-release`.
 
 What depends on the target's state is checked where that state is known:
@@ -898,7 +901,7 @@ function (see 4.4), and all paths derive from the six roots.
 
 - Each operation is tested by feeding it a configuration and probe output and
   asserting on the resulting actions, e.g. that a timer new to the instance
-  is not in `ReplaceUnits.enable`.
+  is not in `UpdateUnits.enable`.
 - Each action type's render function is tested against the expected bash
   lines.
 - The invariants of 4.5 are asserted on the actions of every scenario.

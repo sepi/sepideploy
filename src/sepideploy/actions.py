@@ -10,6 +10,8 @@ from .render import ROOT, fallback, link, sh, sh_c, write_file
 
 
 class Action:
+    runs_app_code: bool = False     # runs the app's own code (as `user`)
+
     @property
     def destructive(self) -> bool:
         """The action can destroy data that no snapshot of this plan keeps."""
@@ -50,7 +52,7 @@ class PrepareDirectories(Action):
     instance: str
 
     def summary(self):
-        return f"PrepareDirectories {self.instance}"
+        return "prepare instance directories"
 
     def render(self, c):
         i = self.instance
@@ -75,7 +77,7 @@ class PrepareDirectories(Action):
 
 
 @dataclass(frozen=True)
-class CreateRelease(Action):
+class InstallRelease(Action):
     release: str
     wheels: tuple[str, ...]
     python: str                     # e.g. "3.11"
@@ -90,8 +92,8 @@ class CreateRelease(Action):
         return self.overwrite
 
     def summary(self):
-        verb = "replace" if self.overwrite else "create"
-        return f"CreateRelease {self.release} ({verb}, {len(self.wheels)} wheels)"
+        verb = "reinstall" if self.overwrite else "install"
+        return f"{verb} release {self.release} ({len(self.wheels)} wheels)"
 
     def render(self, c):
         rel = c.release_dir(self.release)
@@ -131,7 +133,7 @@ class CreateRelease(Action):
 
 
 @dataclass(frozen=True)
-class RemovePaths(Action):
+class Delete(Action):
     """Delete releases, snapshots or upload leftovers (`cleanup`)."""
     paths: tuple[str, ...]
     what: str                       # handwritten summary, e.g. "release v1-py311 (unused)"
@@ -142,20 +144,20 @@ class RemovePaths(Action):
         return self.is_destructive
 
     def summary(self):
-        return f"Remove {self.what}"
+        return f"delete {self.what}"
 
     def render(self, c):
         return [sh(["rm", "-rf", *self.paths])]
 
 
 @dataclass(frozen=True)
-class WriteDatabases(Action):
+class SaveDatabaseInventory(Action):
     instance: str
     databases: tuple[dict, ...]
 
     def summary(self):
         names = ", ".join(f"{d['alias']} → {d.get('name') or d.get('path')}" for d in self.databases)
-        return f"WriteDatabases {names or 'none'}"
+        return f"save database inventory (used by snapshots): {names or 'no databases'}"
 
     def render(self, c):
         return write_file(f"{c.instance_dir(self.instance)}/databases",
@@ -195,7 +197,7 @@ def _write_nginx(c: Config, instance: str, content: str, snippet_existed: bool,
 
 
 @dataclass(frozen=True)
-class NginxSnippet(Action):
+class NginxConfig(Action):
     """Write the instance's snippet (and a new server block) from a release and run `nginx -t`.
 
     With `test_only`, the previous state is restored afterwards and nginx is not reloaded:
@@ -209,9 +211,10 @@ class NginxSnippet(Action):
     test_only: bool = False
 
     def summary(self):
-        verb = "test" if self.test_only else "write, reload nginx"
         extra = ", with a new server block" if self.create_server_block else ""
-        return f"NginxSnippet of {self.release} for {self.instance} ({verb}{extra})"
+        if self.test_only:
+            return f"test nginx config of {self.release}{extra}"
+        return f"update nginx config of {self.release}{extra}, reload nginx"
 
     def render(self, c):
         snip = c.snippet(self.instance)
@@ -234,7 +237,7 @@ class StopInstance(Action):
     units: tuple[str, ...]
 
     def summary(self):
-        return f"StopInstance {self.instance}: {', '.join(self.units)}"
+        return f"stop instance: {', '.join(self.units)}"
 
     def render(self, c):
         main, timers, services = units_by_kind(c, self.instance, self.units)
@@ -265,7 +268,7 @@ class StartInstance(Action):
     units: tuple[str, ...]          # main service and enabled timers
 
     def summary(self):
-        return f"StartInstance {self.instance} ({', '.join(self.units) or 'nothing'})"
+        return f"start instance: {', '.join(self.units) or 'nothing'}"
 
     def render(self, c):
         main, timers, _ = units_by_kind(c, self.instance, self.units)
@@ -281,11 +284,11 @@ class StartInstance(Action):
 
 
 @dataclass(frozen=True)
-class RestartService(Action):
+class RestartInstance(Action):
     instance: str
 
     def summary(self):
-        return f"RestartService {self.instance}"
+        return "restart instance"
 
     def render(self, c):
         return [sh(["systemctl", "restart", c.main_unit(self.instance)])]
@@ -302,7 +305,8 @@ class TakeSnapshot(Action):
     estimated_size: int = 0
 
     def summary(self):
-        return f"TakeSnapshot {self.id} ({len(self.databases)} databases, ≈{human(self.estimated_size)})"
+        n = len(self.databases)
+        return f"take snapshot {self.id} ({n} database{'' if n == 1 else 's'}, ≈{human(self.estimated_size)})"
 
     def render(self, c):
         snap = f"{c.snapshots_dir(self.instance)}/{self.id}"
@@ -340,7 +344,8 @@ class RestoreSnapshot(Action):
         return True
 
     def summary(self):
-        return f"RestoreSnapshot {self.snapshot_dir.rsplit('/', 1)[-1]} into {self.instance}"
+        parts = self.snapshot_dir.rstrip("/").split("/")
+        return f"restore snapshot {parts[-3]}/{parts[-1]}"
 
     def render(self, c):
         lines = []
@@ -388,12 +393,12 @@ def restore_database(snapshot_dir: str, d: dict) -> list[str]:
 
 
 @dataclass(frozen=True)
-class ExtractSnapshot(Action):
+class UnpackSnapshot(Action):
     instance: str
     id: str
 
     def summary(self):
-        return f"ExtractSnapshot {self.id}"
+        return f"unpack uploaded snapshot {self.id}"
 
     def render(self, c):
         snaps = c.snapshots_dir(self.instance)
@@ -413,14 +418,16 @@ def _manage(c: Config, instance: str, release: str, args: list[str]) -> str:
 
 
 @dataclass(frozen=True)
-class Migrate(Action):
+class MigrateDatabase(Action):
     instance: str
     release: str
     pending: tuple[str, ...]
     on_failure: tuple[Action, ...] = ()
+    runs_app_code = True
 
     def summary(self):
-        return f"Migrate with {self.release} ({len(self.pending)} pending: {', '.join(self.pending) or 'none'})"
+        pending = f"{len(self.pending)} pending: {', '.join(self.pending)}" if self.pending else "nothing pending"
+        return f"migrate database with {self.release} ({pending})"
 
     def render(self, c):
         otherwise = [line for a in self.on_failure for line in a.render(c)]
@@ -428,13 +435,14 @@ class Migrate(Action):
 
 
 @dataclass(frozen=True)
-class PostRestore(Action):
+class AdaptRestoredData(Action):
     instance: str
     release: str
     source: str
+    runs_app_code = True
 
     def summary(self):
-        return f"PostRestore --source {self.source}"
+        return f"adapt restored data to this instance (post_restore --source {self.source})"
 
     def render(self, c):
         return [_manage(c, self.instance, self.release, ["post_restore", "--source", self.source])]
@@ -448,7 +456,9 @@ class SwitchRelease(Action):
     timestamp: str
 
     def summary(self):
-        return f"SwitchRelease {self.from_ or '(none)'} → {self.to}"
+        if not self.from_:
+            return f"switch to release {self.to} (first activation)"
+        return f"switch release {self.from_} → {self.to}"
 
     def render(self, c):
         d = c.instance_dir(self.instance)
@@ -460,7 +470,7 @@ class SwitchRelease(Action):
 
 
 @dataclass(frozen=True)
-class ReplaceUnits(Action):
+class UpdateUnits(Action):
     instance: str
     release: str
     old: tuple[str, ...]            # unit names of the instance before
@@ -469,7 +479,7 @@ class ReplaceUnits(Action):
     enable: tuple[str, ...]
 
     def summary(self):
-        return f"ReplaceUnits {len(self.templates)} units; enable {', '.join(self.enable) or 'none'}"
+        return f"update systemd units ({len(self.templates)}); enable {', '.join(self.enable) or 'none'}"
 
     def new(self) -> tuple[str, ...]:
         return tuple(instance_unit(t, self.instance) for t in self.templates)
