@@ -37,10 +37,6 @@ class Action:
         """The undo key whose effect this action ends as planned."""
         return None
 
-    def paths(self, c: Config) -> list[str]:
-        """Server paths the action writes (checked against the roots in tests)."""
-        return []
-
 
 def units_by_kind(c: Config, instance: str, units):
     main = c.main_unit(instance)
@@ -76,9 +72,6 @@ class PrepareDirectories(Action):
             lines += [sh(["mkdir", "-p", path]), sh(["chown", f"{c.user}:{c.user}", path]),
                       sh(["chmod", "g+rwx,o-rwx", path])]
         return lines
-
-    def paths(self, c):
-        return [c.releases_dir, c.instance_dir(self.instance), c.log_dir, c.etc_dir(self.instance)]
 
 
 @dataclass(frozen=True)
@@ -136,26 +129,23 @@ class CreateRelease(Action):
             return [sh(["rm", "-rf", rel]), sh(["mv", "-T", f"{rel}.old", rel])]
         return []
 
-    def paths(self, c):
-        return [c.release_dir(self.release), c.incoming_dir(self.release)]
-
 
 @dataclass(frozen=True)
-class RemoveRelease(Action):
-    release: str
+class RemovePaths(Action):
+    """Delete releases, snapshots or upload leftovers (`cleanup`)."""
+    paths: tuple[str, ...]
+    what: str                       # handwritten summary, e.g. "release v1-py311 (unused)"
+    is_destructive: bool = True
 
     @property
     def destructive(self):
-        return True
+        return self.is_destructive
 
     def summary(self):
-        return f"RemoveRelease {self.release}"
+        return f"Remove {self.what}"
 
     def render(self, c):
-        return [sh(["rm", "-rf", c.release_dir(self.release)])]
-
-    def paths(self, c):
-        return [c.release_dir(self.release)]
+        return [sh(["rm", "-rf", *self.paths])]
 
 
 @dataclass(frozen=True)
@@ -170,9 +160,6 @@ class WriteDatabases(Action):
     def render(self, c):
         return write_file(f"{c.instance_dir(self.instance)}/databases",
                           json.dumps(list(self.databases), indent=2))
-
-    def paths(self, c):
-        return [f"{c.instance_dir(self.instance)}/databases"]
 
 
 def _nginx_restore(c: Config, instance: str, snippet_existed: bool, site_created: bool) -> list[str]:
@@ -208,57 +195,37 @@ def _write_nginx(c: Config, instance: str, content: str, snippet_existed: bool,
 
 
 @dataclass(frozen=True)
-class TestNginxSnippet(Action):
-    instance: str
-    release: str
-    content: str
-    snippet_existed: bool
-    has_server_block: bool
+class NginxSnippet(Action):
+    """Write the instance's snippet (and a new server block) from a release and run `nginx -t`.
 
-    def summary(self):
-        return f"TestNginxSnippet {self.release}" + ("" if self.has_server_block else ", with a new server block")
-
-    def render(self, c):
-        restore = _nginx_restore(c, self.instance, self.snippet_existed, not self.has_server_block)
-        return (_write_nginx(c, self.instance, self.content, self.snippet_existed,
-                             not self.has_server_block)
-                + fallback(sh(["nginx", "-t", "-q"]), restore)
-                + restore)
-
-    def requires(self):
-        return ("nginx",)
-
-    def paths(self, c):
-        return [c.snippet(self.instance), c.site_available(self.instance), c.site_enabled(self.instance)]
-
-
-@dataclass(frozen=True)
-class WriteNginxSnippet(Action):
+    With `test_only`, the previous state is restored afterwards and nginx is not reloaded:
+    the activation's check before anything is stopped (3.3 step 2).
+    """
     instance: str
     release: str
     content: str
     snippet_existed: bool
     create_server_block: bool
+    test_only: bool = False
 
     def summary(self):
-        extra = ", new server block" if self.create_server_block else ""
-        return f"WriteNginxSnippet {self.release}{extra}"
+        verb = "test" if self.test_only else "write, reload nginx"
+        extra = ", with a new server block" if self.create_server_block else ""
+        return f"NginxSnippet of {self.release} for {self.instance} ({verb}{extra})"
 
     def render(self, c):
+        snip = c.snippet(self.instance)
         restore = _nginx_restore(c, self.instance, self.snippet_existed, self.create_server_block)
-        lines = _write_nginx(c, self.instance, self.content, self.snippet_existed,
-                             self.create_server_block)
+        lines = _write_nginx(c, self.instance, self.content, self.snippet_existed, self.create_server_block)
         lines += fallback(sh(["nginx", "-t", "-q"]), restore)
+        if self.test_only:
+            return lines + restore
         if self.snippet_existed:
-            lines.append(sh(["rm", "-f", f"{c.snippet(self.instance)}.bak"]))
-        lines.append(sh(["systemctl", "reload", "nginx"]))
-        return lines
+            lines.append(sh(["rm", "-f", f"{snip}.bak"]))
+        return lines + [sh(["systemctl", "reload", "nginx"])]
 
     def requires(self):
         return ("nginx",)
-
-    def paths(self, c):
-        return [c.snippet(self.instance), c.site_available(self.instance), c.site_enabled(self.instance)]
 
 
 @dataclass(frozen=True)
@@ -267,7 +234,7 @@ class StopInstance(Action):
     units: tuple[str, ...]
 
     def summary(self):
-        return f"StopInstance {self.instance} ({len(self.units)} active units)"
+        return f"StopInstance {self.instance}: {', '.join(self.units)}"
 
     def render(self, c):
         main, timers, services = units_by_kind(c, self.instance, self.units)
@@ -360,9 +327,6 @@ class TakeSnapshot(Action):
     def space(self, c):
         return [(c.var_root, self.estimated_size)]
 
-    def paths(self, c):
-        return [f"{c.snapshots_dir(self.instance)}/{self.id}"]
-
 
 @dataclass(frozen=True)
 class RestoreSnapshot(Action):
@@ -395,9 +359,6 @@ class RestoreSnapshot(Action):
     def space(self, c):
         return [(c.var_root, self.snapshot_size)]
 
-    def paths(self, c):
-        return [f"{c.instance_dir(self.instance)}/{d}" for d in c.var_dirs]
-
 
 # Entries of `pg_restore -l` that the restore leaves out (3.5).
 RESTORE_LIST_FILTER = (r"^[0-9]+; [0-9]+ [0-9]+ EXTENSION "
@@ -427,25 +388,6 @@ def restore_database(snapshot_dir: str, d: dict) -> list[str]:
 
 
 @dataclass(frozen=True)
-class RemoveSnapshot(Action):
-    instance: str
-    id: str
-
-    @property
-    def destructive(self):
-        return True
-
-    def summary(self):
-        return f"RemoveSnapshot {self.instance} {self.id}"
-
-    def render(self, c):
-        return [sh(["rm", "-rf", f"{c.snapshots_dir(self.instance)}/{self.id}"])]
-
-    def paths(self, c):
-        return [f"{c.snapshots_dir(self.instance)}/{self.id}"]
-
-
-@dataclass(frozen=True)
 class ExtractSnapshot(Action):
     instance: str
     id: str
@@ -463,9 +405,6 @@ class ExtractSnapshot(Action):
 
     def requires(self):
         return ("tar", "sha256sum")
-
-    def paths(self, c):
-        return [f"{c.snapshots_dir(self.instance)}/{self.id}"]
 
 
 def _manage(c: Config, instance: str, release: str, args: list[str]) -> str:
@@ -519,9 +458,6 @@ class SwitchRelease(Action):
         lines += link(c.release_dir(self.to), f"{d}/current-release")
         return lines
 
-    def paths(self, c):
-        return [f"{c.instance_dir(self.instance)}/current-release"]
-
 
 @dataclass(frozen=True)
 class ReplaceUnits(Action):
@@ -556,23 +492,6 @@ class ReplaceUnits(Action):
 
     def requires(self):
         return ("systemctl",)
-
-    def paths(self, c):
-        return [f"{c.systemd_root}/{u}" for u in self.new()] + [f"{c.instance_dir(self.instance)}/units"]
-
-
-@dataclass(frozen=True)
-class CleanIncoming(Action):
-    leftovers: tuple[str, ...]
-
-    def summary(self):
-        return f"CleanIncoming {len(self.leftovers)} leftovers"
-
-    def render(self, c):
-        return [sh(["rm", "-rf", *self.leftovers])] if self.leftovers else []
-
-    def paths(self, c):
-        return list(self.leftovers)
 
 
 def instance_unit(template: str, instance: str) -> str:

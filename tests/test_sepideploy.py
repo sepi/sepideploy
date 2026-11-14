@@ -255,12 +255,14 @@ class ActivateTest(unittest.TestCase):
     def test_first_activation(self):
         plan = O.activate(C, state(), X, "v2-py311", ts=TS)
         kinds = [type(a).__name__ for a in plan.actions]
-        self.assertEqual(kinds, ["TestNginxSnippet", "WriteDatabases", "TakeSnapshot", "Migrate",
-                                 "SwitchRelease", "ReplaceUnits", "WriteNginxSnippet", "StartInstance"])
+        self.assertEqual(kinds, ["NginxSnippet", "WriteDatabases", "TakeSnapshot", "Migrate",
+                                 "SwitchRelease", "ReplaceUnits", "NginxSnippet", "StartInstance"])
+        test, write = of(plan, A.NginxSnippet)
+        self.assertTrue(test.test_only and not write.test_only)
         units = of(plan, A.ReplaceUnits)[0]
         self.assertEqual(units.enable, (MAIN,))                     # timers stay off
         self.assertIsNone(of(plan, A.SwitchRelease)[0].from_)
-        self.assertTrue(of(plan, A.WriteNginxSnippet)[0].create_server_block)
+        self.assertTrue(write.create_server_block)
         self.assertTrue(any("timer not enabled" in n and MAIL_TIMER in n for n in plan.notes))
         self.assertEqual(of(plan, A.StartInstance)[0].units, (MAIN,))
         self.assertEqual(of(plan, A.Migrate)[0].pending, ("alerts.0012_x",))
@@ -284,7 +286,7 @@ class ActivateTest(unittest.TestCase):
         self.assertEqual(snap.id, f"{TS}-pre-v2-py311")
         self.assertEqual(snap.link_dest, "20261101T000000Z-pre-v1-py311")
         self.assertEqual(of(plan, A.SwitchRelease)[0].from_, "v1-py311")
-        self.assertFalse(of(plan, A.WriteNginxSnippet)[0].create_server_block)
+        self.assertFalse(of(plan, A.NginxSnippet)[-1].create_server_block)
         self.assertTrue(any(n.startswith("downtime") for n in plan.notes))
         self.assertEqual(O.invariant_violations(C, plan), [])
 
@@ -421,11 +423,13 @@ class CleanupTest(unittest.TestCase):
             st.instance(X).snapshots[f"2026010{i:02d}T000000Z-pre-x"] = P.Snapshot("", 0, None)
         st.instance(X).snapshots["20260101T000000Z-manual"] = P.Snapshot("", 0, None)
         plan = O.cleanup(C, st)
-        removed = {a.release for a in of(plan, A.RemoveRelease)}
-        self.assertEqual(removed, {"r2", "broken"})
-        snaps = {a.id for a in of(plan, A.RemoveSnapshot)}
+        removed = {p for a in of(plan, A.RemovePaths) for p in a.paths}
+        self.assertEqual({p for p in removed if "/releases/" in p},
+                         {C.release_dir("r2"), C.release_dir("broken")})
+        snaps = {p for p in removed if "/snapshots/" in p}
         self.assertEqual(len(snaps), 2)
-        self.assertNotIn("20260101T000000Z-manual", snaps)
+        self.assertFalse(any(p.endswith("-manual") for p in snaps))
+        self.assertEqual(O.invariant_violations(C, plan), [])
 
 
 STATE_FIELDS = {f.name for f in dataclasses.fields(P.State)}
@@ -539,6 +543,12 @@ class StageTimestampTest(unittest.TestCase):
         self.assertTrue(cli.script_name(stage, ts).startswith(ts))
         self.assertEqual(of(result, A.TakeSnapshot)[0].id, f"{ts}-pre-v2-py311")
         self.assertEqual(of(result, A.SwitchRelease)[0].timestamp, ts)
+
+
+class PathsTest(unittest.TestCase):
+    def test_paths_outside_roots_are_found(self):
+        plan = A.Plan([A.RemovePaths(("/home/someone/data",), "a path outside the roots")])
+        self.assertEqual(len(O.invariant_violations(C, plan)), 1)
 
 
 class RenderTest(unittest.TestCase):

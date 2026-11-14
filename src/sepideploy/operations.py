@@ -204,7 +204,7 @@ def switch_actions(c: Config, st: P.State, x: str, to: str, ts: str,
                             A.ReplaceUnits(x, to, old, templates, disable, tuple(enable))]
     if to in st.release_nginx:
         content = st.release_nginx[to].replace("@instance@", x)
-        acts.append(A.WriteNginxSnippet(x, to, content, inst.snippet, not inst.server_block))
+        acts.append(A.NginxSnippet(x, to, content, inst.snippet, not inst.server_block))
         if inst.server_block and not inst.include:
             notes.append(f"warning: {c.site_available(x)} does not include {c.snippet(x)}")
     for t in new_timers:
@@ -240,7 +240,7 @@ def activate(c: Config, st: P.State, x: str, release: str, ts: str | None = None
                         and "No planned migration" not in l)
     if release in st.release_nginx:
         content = st.release_nginx[release].replace("@instance@", x)
-        acts.append(A.TestNginxSnippet(x, release, content, inst.snippet, inst.server_block))
+        acts.append(A.NginxSnippet(x, release, content, inst.snippet, not inst.server_block, test_only=True))
     if django:
         acts.append(A.WriteDatabases(x, dbs))
     templates = st.release_units.get(release, [])
@@ -347,13 +347,17 @@ def cleanup(c: Config, st: P.State) -> A.Plan:
     complete = {r: rec for r, rec in st.releases.items() if rec}
     newest = sorted(complete, key=lambda r: complete[r].get("installed", ""), reverse=True)
     keep = set(newest[: c.keep_releases]) | linked
-    acts: list[A.Action] = [A.RemoveRelease(r) for r in sorted(st.releases) if r not in keep]
+    acts: list[A.Action] = [
+        A.RemovePaths((c.release_dir(r),), f"release {r} ({'incomplete' if st.releases[r] is None else 'unused'})")
+        for r in sorted(st.releases) if r not in keep]
     for inst in st.instances.values():
         auto = sorted(s for s in inst.snapshots if "-pre-" in s)
         for sid in auto[: max(0, len(auto) - c.keep_snapshots)]:
-            acts.append(A.RemoveSnapshot(inst.name, sid))
+            acts.append(A.RemovePaths((f"{c.snapshots_dir(inst.name)}/{sid}",),
+                                      f"snapshot {inst.name}/{sid} (beyond keep_snapshots)"))
     if st.incoming:
-        acts.append(A.CleanIncoming(tuple(st.incoming)))
+        acts.append(A.RemovePaths(tuple(st.incoming), f"{len(st.incoming)} upload leftovers in incoming/",
+                                  is_destructive=False))
     return A.Plan(acts, notes=[] if acts else ["nothing to clean up"])
 
 
@@ -373,10 +377,33 @@ def invariant_violations(c: Config, plan: A.Plan) -> list[str]:
         elif isinstance(a, (A.RestoreSnapshot, A.Migrate)):
             if a.instance not in snapshotted:
                 problems.append(f"{type(a).__name__}({a.instance}) without a snapshot")
-        for p in a.paths(c):
+        for p in script_paths(a.render(c)):
             if not any(p == r or p.startswith(r.rstrip("/") + "/") for r in c.roots) \
-                    and not p.startswith("/tmp/sepideploy-"):
-                problems.append(f"{type(a).__name__} writes {p} outside the roots")
+                    and not p.startswith(("/tmp/sepideploy-", "/dev/")):
+                problems.append(f"{type(a).__name__} uses {p} outside the roots")
     for x in stopped:
         problems.append(f"StopInstance({x}) without StartInstance")
     return problems
+
+
+def script_paths(lines: list[str]) -> list[str]:
+    """Absolute paths in the command words of rendered lines (here-document bodies skipped)."""
+    import re
+    import shlex
+    paths, heredoc = [], None
+    for line in lines:
+        if heredoc:
+            heredoc = None if line == heredoc else heredoc
+            continue
+        m = re.search(r"<<'([A-Z_]+)'$", line)
+        if m:
+            heredoc = m.group(1)
+        try:
+            words = shlex.split(line.replace("<<", " "))
+        except ValueError:
+            continue
+        for w in words:
+            w = w.split("=", 1)[1] if w.startswith("--") and "=" in w else w
+            if w.startswith("/") and "/" in w[1:]:
+                paths.append(w)
+    return paths
