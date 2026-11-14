@@ -136,6 +136,14 @@ def pg(dbs) -> tuple[dict, ...]:
     return tuple(d for d in dbs or () if d.get("engine") == "postgresql")
 
 
+def pending_migrations(st: P.State) -> tuple[str, ...]:
+    """The migrations listed by `manage migrate --plan`."""
+    _, out = st.manage.get("migrate_plan", (0, ""))
+    return tuple(l.strip() for l in out.splitlines()
+                 if l.strip() and not l.startswith(" ") and "Planned operations" not in l
+                 and "No planned migration" not in l)
+
+
 # ---------------------------------------------------------------- snapshots
 
 def snapshot_action(c: Config, st: P.State, x: str, dbs, label: str, ts: str) -> A.TakeSnapshot:
@@ -207,8 +215,10 @@ def switch_actions(c: Config, st: P.State, x: str, to: str, ts: str,
         acts.append(A.NginxConfig(x, to, content, inst.snippet, not inst.server_block))
         if inst.server_block and not inst.include:
             notes.append(f"warning: {c.site_available(x)} does not include {c.snippet(x)}")
-    for t in new_timers:
-        notes.append(f"timer not enabled: sudo systemctl enable --now {t}")
+    if new_timers:
+        jobs = ", ".join(t.split("@", 1)[0].removeprefix(f"{c.app_name}-") for t in new_timers)
+        notes.append(f"timers not enabled: {jobs}; turn them on with "
+                     f"sudo systemctl enable --now {' '.join(new_timers)}")
     return acts, new
 
 
@@ -234,10 +244,7 @@ def activate(c: Config, st: P.State, x: str, release: str, ts: str | None = None
         if rc != 0:
             raise Refused(f"manage check failed:\n{out}")
         dbs = databases_from_settings(c, st, x)
-        rc, out = st.manage.get("migrate_plan", (0, ""))
-        pending = tuple(l.strip() for l in out.splitlines()
-                        if l.strip() and not l.startswith(" ") and "Planned operations" not in l
-                        and "No planned migration" not in l)
+        pending = pending_migrations(st)
     if release in st.release_nginx:
         content = st.release_nginx[release].replace("@instance@", x)
         acts.append(A.NginxConfig(x, release, content, inst.snippet, not inst.server_block, test_only=True))
@@ -258,8 +265,9 @@ def activate(c: Config, st: P.State, x: str, release: str, ts: str | None = None
     acts += switch
     acts.append(start_action(c, st, x, new))
     if active:
-        notes.insert(0, f"downtime: snapshot (≈{A.human(snap.estimated_size)}), "
-                        f"{len(pending)} migration{'' if len(pending) == 1 else 's'}, start")
+        n = len(pending)
+        notes.insert(0, f"the site is down during the snapshot (≈{A.human(snap.estimated_size)}), "
+                        f"{n} migration{'' if n == 1 else 's'} and the start; nginx shows the maintenance page")
     return A.Plan(acts, notes=notes)
 
 
@@ -297,8 +305,9 @@ def restore_actions(c: Config, st: P.State, x: str, source: str, sid: str,
         switch, units = switch_actions(c, st, x, rel, ts, notes)
         acts += switch
     acts.append(start_action(c, st, x, units))
-    notes.insert(0, f"restoring {source}/{sid} (≈{A.human(snap.size)}) into {x}; "
-                    "data written since then in the target is lost")
+    origin = "" if source == x else f" of {source}"
+    notes.insert(0, f"the data is replaced by the snapshot{origin} from {A.when(sid)}; "
+                    "changes made since then are lost (a pre-restore snapshot is taken first)")
     return acts
 
 
@@ -336,7 +345,8 @@ def rollback(c: Config, st: P.State, x: str, *, to: str | None = None, with_rest
     switch, new = switch_actions(c, st, x, target, ts, notes)
     acts += switch
     acts.append(start_action(c, st, x, new))
-    notes.insert(0, "var data stays at the newer schema")
+    notes.insert(0, "only the code goes back; the data keeps the newer database schema "
+                    "(use --restore to go back to the snapshot taken before the switch)")
     return A.Plan(acts, notes=notes)
 
 
@@ -354,7 +364,7 @@ def cleanup(c: Config, st: P.State) -> A.Plan:
         auto = sorted(s for s in inst.snapshots if "-pre-" in s)
         for sid in auto[: max(0, len(auto) - c.keep_snapshots)]:
             acts.append(A.Delete((f"{c.snapshots_dir(inst.name)}/{sid}",),
-                                      f"snapshot {inst.name}/{sid} (beyond keep_snapshots)"))
+                                 f"snapshot {inst.name}/{sid} (beyond keep_snapshots)", is_destructive=False))
     if st.incoming:
         acts.append(A.Delete(tuple(st.incoming), f"upload leftovers in incoming/ ({len(st.incoming)})",
                                   is_destructive=False))

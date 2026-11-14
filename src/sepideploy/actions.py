@@ -508,6 +508,16 @@ def instance_unit(template: str, instance: str) -> str:
     return template.replace("@.", f"@{instance}.", 1)
 
 
+def when(ts: str | None) -> str:
+    """`20261101T101500Z…` → `1 Nov 2026 10:15 UTC`."""
+    import datetime as _dt
+    try:
+        t = _dt.datetime.strptime((ts or "")[:15], "%Y%m%dT%H%M%S")
+    except ValueError:
+        return ts or "?"
+    return f"{t.day} {t:%b %Y %H:%M} UTC"
+
+
 def human(n: int) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if n < 1024 or unit == "TB":

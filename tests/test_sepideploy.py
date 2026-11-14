@@ -263,7 +263,7 @@ class ActivateTest(unittest.TestCase):
         self.assertEqual(units.enable, (MAIN,))                     # timers stay off
         self.assertIsNone(of(plan, A.SwitchRelease)[0].from_)
         self.assertTrue(write.create_server_block)
-        self.assertTrue(any("timer not enabled" in n and MAIL_TIMER in n for n in plan.notes))
+        self.assertTrue(any("timers not enabled: send_mail, sync" in n and MAIL_TIMER in n for n in plan.notes))
         self.assertEqual(of(plan, A.StartInstance)[0].units, (MAIN,))
         self.assertEqual(of(plan, A.MigrateDatabase)[0].pending, ("alerts.0012_x",))
         self.assertEqual(O.invariant_violations(C, plan), [])
@@ -287,7 +287,7 @@ class ActivateTest(unittest.TestCase):
         self.assertEqual(snap.link_dest, "20261101T000000Z-pre-v1-py311")
         self.assertEqual(of(plan, A.SwitchRelease)[0].from_, "v1-py311")
         self.assertFalse(of(plan, A.NginxConfig)[-1].create_server_block)
-        self.assertTrue(any(n.startswith("downtime") for n in plan.notes))
+        self.assertTrue(any(n.startswith("the site is down") for n in plan.notes))
         self.assertEqual(O.invariant_violations(C, plan), [])
 
     def test_masked_unit_is_not_touched(self):
@@ -529,6 +529,8 @@ class StageTimestampTest(unittest.TestCase):
             return O.activate(C, st, X, "v2-py311", ts=ts)
 
         class FakeTransport:
+            host = "fake-host"
+
             def probe(self, text):
                 return probe_output(current="v1-py311", units_file=[MAIN],
                                     unit_states={MAIN: ("enabled", "active")})
@@ -551,9 +553,30 @@ class PathsTest(unittest.TestCase):
         self.assertEqual(len(O.invariant_violations(C, plan)), 1)
 
 
+class FactsTest(unittest.TestCase):
+    def test_activate_facts(self):
+        from sepideploy.report import facts
+        st = state(current="v1-py311", previous={"20261101T101500Z": "v0-py311"},
+                   units_file=[MAIN, MAIL_TIMER], databases=[PG_DB], server_block=True, include=True,
+                   unit_states={MAIN: ("enabled", "active"), MAIL_TIMER: ("disabled", "inactive")})
+        f = dict(facts(C, st, "activate", X, "v2-py311"))
+        self.assertIn("running v1-py311 since 1 Nov 2026 10:15 UTC", f["release"])
+        self.assertEqual(f["units"], "site active · send_mail timer off (disabled)")
+        self.assertIn("myapp_staging", f["databases"])
+        self.assertIn("owner myapp_staging exists", f["databases"])
+        self.assertEqual(f["django"], "check ok; 1 migration pending")
+        self.assertIn("includes sepideploy's config", f["nginx"])
+
+    def test_unreadable_roles_are_reported(self):
+        from sepideploy.report import facts
+        st = state(databases=[PG_DB])
+        st.roles.clear()
+        self.assertIn("could not be read", dict(facts(C, st, "snapshot", X))["databases"])
+
+
 class FormatPlanTest(unittest.TestCase):
     def test_downtime_window_marks_and_notes(self):
-        from sepideploy.cli import format_plan
+        from sepideploy.report import format_plan
         st = state(current="v1-py311", units_file=[MAIN], databases=[PG_DB], server_block=True,
                    snippet=True, include=True, unit_states={MAIN: ("enabled", "active")})
         lines = format_plan(O.activate(C, st, X, "v2-py311", ts=TS))
@@ -561,15 +584,20 @@ class FormatPlanTest(unittest.TestCase):
         start = next(i for i, l in enumerate(lines) if "start instance" in l)
         self.assertTrue(lines[stop].strip().startswith("┌") and lines[start].strip().startswith("└"))
         self.assertTrue(all(l.strip().startswith("│") for l in lines[stop + 1:start]))
-        self.assertTrue(lines[0].strip().startswith("•"))
+        self.assertEqual(lines[0], "  plan")
+        self.assertTrue(lines[1].strip().startswith("•"))
         self.assertIn("[runs app code]", next(l for l in lines if "migrate database" in l))
-        self.assertIn("  notes:", lines)
-        self.assertLess(start, lines.index("  notes:"))
+        self.assertIn("  notes", lines)
+        self.assertLess(start, lines.index("  notes"))
+
+    def test_dry_run_heading(self):
+        from sepideploy.report import format_plan
+        self.assertEqual(format_plan(A.Plan(), dry_run=True)[0], "  DRY RUN plan")
 
     def test_destructive_mark(self):
-        from sepideploy.cli import format_plan
+        from sepideploy.report import format_plan
         lines = format_plan(A.Plan([A.Delete(("/usr/local/lib/django/myapp/releases/x",), "release x (unused)")]))
-        self.assertTrue(lines[0].strip().startswith("!"))
+        self.assertTrue(lines[1].strip().startswith("!"))
         self.assertIn("destroys data", lines[-1])
 
 

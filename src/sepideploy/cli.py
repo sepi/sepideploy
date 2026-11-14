@@ -9,6 +9,7 @@ import shlex
 import sys
 import tarfile
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -20,6 +21,7 @@ from . import render
 from .build import Build, BuildError, ReleaseId, build, release_id
 from .config import Config, ConfigError, load
 from .local import LocalCommand, LocalError
+from .report import facts, format_plan, format_probe
 from .transport import Transport, TransportError
 
 
@@ -40,6 +42,7 @@ class Stage:
     plan: Callable[[P.State, Build | None, str], A.Plan]      # (state, build, timestamp)
     build: Callable[[P.State], Build | None] | None = None
     number: int | None = None
+    release: str | None = None      # the release the stage switches to, for the facts
 
 
 def confirm(ctx: Context, x: str, plan: A.Plan) -> None:
@@ -65,18 +68,21 @@ def probe(ctx: Context, queries: list[P.Query]) -> P.State:
 
 def run_stage(ctx: Context, stage: Stage) -> A.Plan:
     """probe → [build] → plan → confirm → upload → run (4.2)."""
+    started = time.monotonic()
     state = probe_stage(ctx, stage)
+    probed = f"{ctx.transport.host}: {len(stage.queries)} queries, {time.monotonic() - started:.1f} s"
     built = stage.build(state) if stage.build else None
     ts = O.timestamp()          # one timestamp per stage: script name, snapshot ids, links (4.2)
     plan = stage.plan(state, built, ts)
-    print_summary(stage, plan)
+    probe_lines = format_probe(probed, facts(ctx.config, state, stage.command, stage.instance, stage.release))
+    print_summary(stage, plan, probe_lines, dry_run=bool(ctx.dry_run))
     if not plan.actions:
         return plan
     confirm(ctx, stage.instance, plan)
     uploads = [ctx.transport.upload_command(src, dst) for src, dst in plan.uploads]
     print_uploads(uploads)
     name = script_name(stage, ts)
-    text = render.script(script_header(stage, name, plan), plan.actions, ctx.config)
+    text = render.script(script_header(stage, name, plan, probe_lines), plan.actions, ctx.config)
     if ctx.dry_run:
         print_dry_run(ctx, text)
         return plan
@@ -98,8 +104,10 @@ def script_name(stage: Stage, ts: str) -> str:
     return f"{ts}-{stage.command}-{stage.instance}{number}"
 
 
-def script_header(stage: Stage, name: str, plan: A.Plan) -> list[str]:
-    return [f"sepideploy {stage.command} --instance {stage.instance}", f"script {name}", *plan.summary()]
+def script_header(stage: Stage, name: str, plan: A.Plan, found: list[str]) -> list[str]:
+    """The script's header comments: command, name, the facts it was planned from, the plan."""
+    return ([f"sepideploy {stage.command} --instance {stage.instance}", f"script {name}", ""]
+            + [line.rstrip() for line in found] + [""] + format_plan(plan))
 
 
 def execute(ctx: Context, name: str, text: str, uploads: list[LocalCommand]) -> None:
@@ -117,33 +125,10 @@ def execute(ctx: Context, name: str, text: str, uploads: list[LocalCommand]) -> 
 
 # ---------------------------------------------------------------- output
 
-def format_plan(plan: A.Plan) -> list[str]:
-    """The plan as shown before it runs: actions, the downtime window, then the notes.
-
-    •  an action           !  a destructive action
-    ┌ │ └  stop to start: the instance is down, nginx shows the maintenance page
-    """
-    lines, down = [], False
-    for a in plan.actions:
-        mark = "!" if a.destructive else "•"
-        if isinstance(a, A.StopInstance):
-            prefix, down = "┌ ", True
-        elif isinstance(a, A.StartInstance) and down:
-            prefix, down = "└ ", False
-        else:
-            prefix = ("│ " if down else "") + mark + " "
-        tag = "  [runs app code]" if a.runs_app_code else ""
-        lines.append(f"  {prefix}{a.summary()}{tag}")
-    if plan.destructive:
-        lines.append("  (! destroys data that no snapshot of this plan keeps)")
-    if plan.notes:
-        lines += ["", "  notes:"] + [f"  - {n}" for n in plan.notes]
-    return lines
-
-
-def print_summary(stage: Stage, plan: A.Plan) -> None:
-    print(f"{stage.command} {stage.instance}")
-    for line in format_plan(plan):
+def print_summary(stage: Stage, plan: A.Plan, found: list[str], dry_run: bool = False) -> None:
+    target = f" → {stage.release}" if stage.release else ""
+    print(f"{stage.command} {stage.instance}{target}")
+    for line in ["", *found, "", *format_plan(plan, dry_run)]:
         print(line)
 
 
@@ -153,9 +138,10 @@ def print_uploads(uploads: list[LocalCommand]) -> None:
 
 
 def print_dry_run(ctx: Context, text: str) -> None:
+    """The plan is already marked DRY RUN; with --dry-run=script, also show the script."""
     if ctx.dry_run == "script":
+        print()
         print(text)
-    print("  (dry run: nothing uploaded or run)")
 
 
 # ---------------------------------------------------------------- install
@@ -208,7 +194,7 @@ def cmd_install(ctx, x, args):
 def cmd_activate(ctx, x, args):
     c = ctx.config
     run_stage(ctx, Stage("activate", x, O.probe_instance(c, x, args.release),
-                         lambda st, b, ts: O.activate(c, st, x, args.release, ts=ts)))
+                         lambda st, b, ts: O.activate(c, st, x, args.release, ts=ts), release=args.release))
 
 
 def cmd_rollback(ctx, x, args):
@@ -249,7 +235,7 @@ def cmd_update(ctx, x, args):
         print("cleanup: planned after stage 2")
         return
     run_stage(ctx, Stage("update", x, O.probe_instance(c, x, rid),
-                         lambda st, b, ts: O.activate(c, st, x, rid, ts=ts), number=2))
+                         lambda st, b, ts: O.activate(c, st, x, rid, ts=ts), number=2, release=rid))
     cmd_cleanup(ctx, x, args)
 
 
