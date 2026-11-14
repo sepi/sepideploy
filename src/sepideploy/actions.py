@@ -338,7 +338,7 @@ class TakeSnapshot(Action):
         lines = [sh(["mkdir", "-p", "-m", "0700", f"{snap}/db", f"{snap}/files"])]
         for d in self.databases:
             dump = f"{snap}/db/{d['alias']}.dump"
-            lines.append(f"{sh(['pg_dump', '-Fc', d['name']], user='postgres')} | {sh(['tee', dump])} >/dev/null")
+            lines.append(sh(["pg_dump", "-Fc", *as_owner(d), "-f", dump], env=pgpass_env(c, self.instance)))
         rsync = ["rsync", "-a"]
         if self.link_dest:
             rsync.append(f"--link-dest={c.snapshots_dir(self.instance)}/{self.link_dest}/files")
@@ -380,7 +380,7 @@ class RestoreSnapshot(Action):
                       sh(["rsync", "-a", "--delete", f"{self.snapshot_dir}/files/{d}/", f"{target}/"]),
                       sh(["chown", "-R", f"{c.user}:{c.user}", target])]
         for d in self.databases:
-            lines += restore_database(self.snapshot_dir, d)
+            lines += restore_database(c, self.instance, self.snapshot_dir, d)
         return lines
 
     def requires(self):
@@ -397,24 +397,28 @@ RESTORE_LIST_FILTER = (r"^[0-9]+; [0-9]+ [0-9]+ EXTENSION "
                        r"| TABLE DATA public spatial_ref_sys ")
 
 
-def restore_database(snapshot_dir: str, d: dict) -> list[str]:
-    name, owner, alias = d["name"], d["owner"], d["alias"]
-    tmp = f"/tmp/sepideploy-restore-{name}"
-    psql = ["psql", "-X", "-v", "ON_ERROR_STOP=1"]
-    lines = [sh(["install", "-o", "postgres", "-m", "0600", f"{snapshot_dir}/db/{alias}.dump", f"{tmp}.dump"]),
-             sh([*psql, "-c", f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)',
-                 "-c", f'CREATE DATABASE "{name}" OWNER "{owner}"',
-                 "-c", f'REVOKE CONNECT, TEMPORARY ON DATABASE "{name}" FROM PUBLIC'], user="postgres")]
-    ext = [arg for e in d.get("extensions", ()) for arg in ("-c", f'CREATE EXTENSION IF NOT EXISTS "{e}"')]
-    lines.append(sh([*psql, "-d", name, *ext, "-c", "REVOKE CREATE ON SCHEMA public FROM PUBLIC"],
-                    user="postgres"))
-    lines.append(sh_c(f"pg_restore -l {tmp}.dump | grep -v -E '{RESTORE_LIST_FILTER}' > {tmp}.list",
-                      user="postgres"))
-    lines.append(sh(["pg_restore", "--no-owner", "--no-privileges", f"--role={owner}",
-                     "--exit-on-error", "-j", "4", "-d", name, "-L", f"{tmp}.list", f"{tmp}.dump"],
-                    user="postgres"))
-    lines.append(sh(["rm", "-f", f"{tmp}.dump", f"{tmp}.list"]))
-    return lines
+def pgpass_env(c: Config, instance: str) -> dict[str, str]:
+    """The instance's own database credentials (2.8); never a superuser."""
+    return {"PGPASSFILE": c.pgpass(instance)}
+
+
+def as_owner(d: dict) -> list[str]:
+    """Connection options: the database's owner, over TCP to localhost, never prompting."""
+    return ["-w", "-h", "localhost", "-p", str(d.get("port") or "5432"), "-U", d["owner"], "-d", d["name"]]
+
+
+def restore_database(c: Config, instance: str, snapshot_dir: str, d: dict) -> list[str]:
+    """As the owner: drop what it owns, then restore the dump. The database and its
+    extensions (the admin's, owned by the superuser) stay (3.5)."""
+    alias, owner = d["alias"], d["owner"]
+    dump = f"{snapshot_dir}/db/{alias}.dump"
+    listing = f"{c.snapshots_dir(instance)}/.restore-{d['name']}.list"     # root's 0700 directory
+    env = pgpass_env(c, instance)
+    return [sh(["psql", "-X", "-v", "ON_ERROR_STOP=1", *as_owner(d), "-c", f'DROP OWNED BY "{owner}"'], env=env),
+            sh_c(f"pg_restore -l {dump} | grep -v -E '{RESTORE_LIST_FILTER}' > {listing}"),
+            sh(["pg_restore", "--no-owner", "--no-privileges", "--exit-on-error", "-j", "4",
+                *as_owner(d), "-L", listing, dump], env=env),
+            sh(["rm", "-f", listing])]
 
 
 @dataclass(frozen=True)

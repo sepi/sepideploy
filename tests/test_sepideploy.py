@@ -49,7 +49,7 @@ def b64(s: str) -> str:
 
 def probe_output(*, current=None, previous=None, units_file=None, unit_states=None,
                  databases=None, snapshots=None, releases=("v1-py311", "v2-py311"),
-                 server_block=False, snippet=False, include=False, manage=True,
+                 server_block=False, snippet=False, include=False, manage=True, login="0",
                  migrate_plan="Planned operations:\nalerts.0012_x\n    Add field\n") -> str:
     lines = ["python\t3 11 x86_64 2.36"]
     for r in releases:
@@ -77,8 +77,15 @@ def probe_output(*, current=None, previous=None, units_file=None, unit_states=No
                   f"manage\tcheck\t0\t{b64('System check identified no issues')}",
                   f"manage\tmigrate_plan\t0\t{b64(migrate_plan)}",
                   f"manage\tcommands\t0\t{b64('check' + chr(10) + 'post_restore')}"]
-    lines += ["db\tmyapp_staging\t1000000", "role\tmyapp_staging", "extension\tmyapp_staging\tpostgis",
-              "du\t500000", f"df\t{C.var_root}\t99999999999"]
+    if login is None:
+        lines.append("pgpass\tmissing")
+    else:
+        lines += ["pgpass\tpresent",
+                  f"login\tmyapp_staging\tmyapp_staging\t5432\t{login}\t"
+                  + (b64("1000000") if login == "0" else b64("FATAL:  password authentication failed"))]
+        if login == "0":
+            lines += ["db\tmyapp_staging\t1000000", "extension\tmyapp_staging\tpostgis"]
+    lines += ["du\t500000", f"df\t{C.var_root}\t99999999999"]
     for sid, rec in (snapshots or {}).items():
         lines.append(f"instance.snapshot\t{X}\t{sid}\t1500000\t{b64(json.dumps(rec))}")
     return "\n".join(lines) + "\n"
@@ -98,7 +105,8 @@ def u(t: str) -> str:
 MAIN = u(f"{APP}@.service")
 MAIL_TIMER = u(f"{APP}-send_mail@.timer")
 SYNC_TIMER = u(f"{APP}-sync@.timer")
-PG_DB = {"alias": "default", "engine": "postgresql", "name": "myapp_staging", "owner": "myapp_staging"}
+PG_DB = {"alias": "default", "engine": "postgresql", "name": "myapp_staging", "owner": "myapp_staging",
+         "port": "5432"}
 
 
 def of(plan, cls):
@@ -219,7 +227,8 @@ class ProbeTest(unittest.TestCase):
         for verb in (" rm ", " mv ", " ln ", " install ", " chmod ", " chown ", " tee ", "migrate --no-input"):
             self.assertNotIn(verb, text)
         # output redirections only to /dev/null (quoted SQL like "<>" is no redirection)
-        unquoted = re.sub(r"'[^']*'", "''", text)
+        code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+        unquoted = re.sub(r"'[^']*'", "''", code)
         self.assertEqual(re.findall(r"(?<![0-9&<])>(?!/dev/null|&2)", unquoted), [])
         for q in self.all_queries():
             if isinstance(q, P.Manage):
@@ -316,9 +325,19 @@ class ActivateTest(unittest.TestCase):
     def test_refusals(self):
         with self.assertRaises(O.Refused):
             O.activate(C, state(), X, "v9-py311", ts=TS)
+        for kw, why in (({"login": None}, "pgpass does not exist"),
+                        ({"login": "2"}, "cannot log in to myapp_staging as myapp_staging"
+                                         "(.|\n)*password authentication failed")):
+            with self.assertRaisesRegex(O.Refused, why):
+                O.activate(C, state(**kw), X, "v2-py311", ts=TS)
         st = state()
-        st.roles.clear()
-        with self.assertRaisesRegex(O.Refused, "owner role"):
+        st.logins.clear()
+        with self.assertRaisesRegex(O.Refused, "has no line for database myapp_staging(.|\n)*"
+                                               "localhost:5432:myapp_staging:myapp_staging:<password>"):
+            O.activate(C, st, X, "v2-py311", ts=TS)
+        st = state()
+        st.logins["myapp_staging"]["owner"] = "someone_else"
+        with self.assertRaisesRegex(O.Refused, "logs in to myapp_staging as someone_else"):
             O.activate(C, st, X, "v2-py311", ts=TS)
         st = state()
         st.any_databases["other.example.org"] = [PG_DB]
@@ -340,7 +359,9 @@ class ActivateTest(unittest.TestCase):
         self.assertIn("command -v pg_dump", text)                   # preflight
         self.assertIn(f"""trap 'echo "↺ undo: stop instance: 1 service" >&2; sudo systemctl start {MAIN}' EXIT""", text)
         self.assertIn("trap - EXIT", text)
-        self.assertIn("sudo -u postgres pg_dump -Fc myapp_staging", text)
+        self.assertIn("sudo env PGPASSFILE=/usr/local/etc/django/staging.example.org/pgpass pg_dump -Fc "
+                      "-w -h localhost -p 5432 -U myapp_staging -d myapp_staging -f ", text)
+        self.assertNotIn("postgres ", text)                 # never the superuser (2.8)
         self.assertIn("migrate --no-input", text)
         self.assertLess(text.index("pg_dump -Fc"), text.index("migrate --no-input"))
         self.assertLess(text.index(f"systemctl stop {MAIN}"), text.index("pg_dump -Fc"))
@@ -407,8 +428,20 @@ class RollbackRestoreTest(unittest.TestCase):
         self.assertEqual(O.invariant_violations(C, plan), [])
         text = render.script(["t"], plan.actions, C)
         self.assertTrue(bash_syntax_ok(text))
-        self.assertIn("pg_restore --no-owner --no-privileges --role=myapp_staging", text)
-        self.assertIn('CREATE EXTENSION IF NOT EXISTS "postgis"', text)
+        self.assertIn("""-U myapp_staging -d myapp_staging -c 'DROP OWNED BY "myapp_staging"'""", text)
+        self.assertIn("pg_restore --no-owner --no-privileges --exit-on-error -j 4 -w -h localhost -p 5432 "
+                      "-U myapp_staging -d myapp_staging -L ", text)
+        for superuser_only in ("DROP DATABASE", "CREATE DATABASE", "CREATE EXTENSION", "sudo -u postgres"):
+            self.assertNotIn(superuser_only, text)
+
+    def test_restore_needs_the_snapshots_extensions(self):
+        sid = "20261113T000000Z-manual"
+        st = state(current="v2-py311", databases=[PG_DB],
+                   snapshots={sid: {"release": "v2-py311",
+                                    "databases": [{**PG_DB, "extensions": ["postgis", "hstore"]}]}})
+        with self.assertRaisesRegex(O.Refused, r"lacks the extension\(s\) hstore(.|\n)*"
+                                               r"""sudo -u postgres psql -d myapp_staging -c 'CREATE EXTENSION "hstore"'"""):
+            O.restore(C, st, X, sid, ts=TS)
 
     def test_restore_needs_alias(self):
         sid = "20261113T000000Z-manual"
@@ -579,17 +612,16 @@ class FactsTest(unittest.TestCase):
         self.assertIn("running v1-py311 since 1 Nov 2026 10:15 UTC", f["release"])
         self.assertEqual(f["units"], "site active · send_mail timer off (disabled)")
         self.assertIn("myapp_staging", f["databases"])
-        self.assertIn("owner myapp_staging", f["databases"])
+        self.assertIn("login as myapp_staging ok", f["databases"])
         self.assertEqual(f["django"], "check ok; 1 migration pending")
         self.assertIn("includes sepideploy's config", f["nginx"])
 
-    def test_unreadable_roles_are_reported(self):
+    def test_failed_logins_are_reported(self):
         from sepideploy.report import facts
-        st = state(databases=[PG_DB])
-        st.roles.clear()
-        (f,) = facts(C, st, ("databases",), X)
-        self.assertIn("could not be read", f.text)
-        self.assertTrue(f.problem)
+        for kw, text in (({"login": "2"}, "login FAILED"), ({"login": None}, "no pgpass")):
+            (f,) = facts(C, state(databases=[PG_DB], **kw), ("databases",), X)
+            self.assertIn(f"myapp_staging: {text} (as myapp_staging)", f.text)
+            self.assertTrue(f.problem)
 
 
 class CommandLineTest(unittest.TestCase):
@@ -760,6 +792,48 @@ class FormatPlanTest(unittest.TestCase):
         self.assertIn("\033[1;31m!\033[0m", colored)
         self.assertEqual((use_color("always"), use_color("never")), (True, False))
         self.assertFalse(use_color("auto", io.StringIO()))
+
+
+class LoginsQueryTest(unittest.TestCase):
+    """Runs the Logins query in bash, with sudo and psql replaced by stubs."""
+
+    PSQL = r"""#!/bin/bash
+for a; do case "$prev" in -U) u=$a;; -d) n=$a;; -c) sql=$a;; esac; prev=$a; done
+[ "$u" = good ] || { echo "FATAL:  password authentication failed for user $u" >&2; exit 2; }
+case "$sql" in *size*) echo 4096;; *extname*) echo postgis;; esac
+"""
+
+    def run_query(self, pgpass: str | None) -> P.State:
+        with tempfile.TemporaryDirectory() as d:
+            c = config(etc_root=f"{d}/etc")
+            bin_dir = Path(d, "bin")
+            bin_dir.mkdir()
+            (bin_dir / "sudo").write_text('#!/bin/bash\nexec "$@"\n')
+            (bin_dir / "psql").write_text(self.PSQL)
+            for f in bin_dir.iterdir():
+                f.chmod(0o755)
+            if pgpass is not None:
+                Path(c.etc_dir(X)).mkdir(parents=True)
+                Path(c.pgpass(X)).write_text(pgpass)
+            text = "\n".join(P.Logins(X).render(c))
+            out = subprocess.run(["bash", "-c", text], capture_output=True, text=True,
+                                 env={"PATH": f"{bin_dir}:/usr/bin:/bin"}).stdout
+            return P.parse(out, [P.Logins(X)], c)
+
+    def test_logs_in_with_each_line(self):
+        st = self.run_query("# comment\nlocalhost:5432:app_db:good:secret\n"
+                            "localhost:*:other_db:bad:wrong\n*:*:*:good:catch-all\n")
+        self.assertEqual(st.pgpass, "present")
+        self.assertEqual(st.logins["app_db"], {"owner": "good", "port": "5432", "ok": True, "error": ""})
+        self.assertEqual((st.db_sizes["app_db"], st.extensions["app_db"]), (4096, ["postgis"]))
+        bad = st.logins["other_db"]
+        self.assertEqual((bad["port"], bad["ok"]), ("5432", False))
+        self.assertIn("password authentication failed", bad["error"])
+        self.assertNotIn("other_db", st.db_sizes)
+        self.assertNotIn("*", st.logins)                # a wildcard database names no database
+
+    def test_missing_file(self):
+        self.assertEqual(self.run_query(None).pgpass, "missing")
 
 
 class BuildCommandTest(unittest.TestCase):

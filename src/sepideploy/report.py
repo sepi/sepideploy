@@ -120,15 +120,16 @@ def facts(c: Config, st: P.State, areas: tuple[str, ...], x: str,
             dbs = _settings_databases(st)
         parts, problem = [], False
         for d in dbs:
-            exts = ", ".join(st.extensions.get(d["name"], [])) or "no extensions"
-            if d.get("owner") in st.roles:
-                owner = f"owner {d.get('owner')}"
+            login = st.logins.get(d["name"])
+            if login and login["ok"]:
+                exts = ", ".join(st.extensions.get(d["name"], [])) or "no extensions"
+                parts.append(f"{d['name']}: {A.human(st.db_sizes.get(d['name'], 0))}, {exts}, "
+                             f"login as {login['owner']} ok")
             else:
-                owner, problem = f"owner {d.get('owner')} MISSING", True
-            parts.append(f"{d['name']}: {A.human(st.db_sizes.get(d['name'], 0))}, {exts}, {owner}")
-        if not st.roles:
-            parts.append("PostgreSQL roles could not be read")
-            problem = True
+                why = ("no pgpass" if st.pgpass == "missing" else
+                       "no pgpass line" if login is None else "login FAILED")
+                parts.append(f"{d['name']}: {why} (as {d.get('owner')})")
+                problem = True
         out.append(Fact("databases", " · ".join(parts) or "none", problem))
     if "snapshots" in areas:
         snaps = sorted(inst.snapshots)

@@ -417,7 +417,8 @@ COMMANDS = {
 HELP = {
     "prepare": ("create an instance's directories",
                 "Create the instance's directories and set their permissions (spec 3.1). "
-                "Safe to run again. The .env and the PostgreSQL databases and roles are yours to create."),
+                "Safe to run again. The .env, the pgpass (spec 2.8) and the PostgreSQL role, database "
+                "and extensions are yours to create."),
     "build": ("build a release locally, without installing it",
               "Build a release into dist/releases/<id>/ exactly as install would, then stop: "
               "nothing is uploaded (spec 3.2). The server's Python is probed, unless --python "

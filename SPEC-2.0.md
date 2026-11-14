@@ -83,6 +83,7 @@ the release id. The roots follow the FHS: installed software lives in
 
 <etc_root>/<instance>/
 ├── .env                        (written by the admin)
+├── pgpass                      (written by the admin: database passwords, see 2.8)
 └── environment                 (proxy variables, if configured)
 
 <var_root>/<instance>/
@@ -110,6 +111,7 @@ Others write these paths:
 | Path                                                     | Written by                      |
 |----------------------------------------------------------|---------------------------------|
 | `<etc_root>/<instance>/.env`                             | the admin                       |
+| `<etc_root>/<instance>/pgpass`                           | the admin (2.8)                 |
 | `/etc/systemd/system/<target>.wants/<unit>@<instance>.*` | `systemctl enable`              |
 | `/etc/systemd/system/<unit>@<instance>.<type>.d/*.conf`  | the admin (`systemctl edit`)    |
 | `/run/<instance>/<instance>.sock`                        | systemd (`RuntimeDirectory=%i`) |
@@ -300,7 +302,8 @@ A snapshot contains:
 
 - `files/`, a copy of `var_dirs`, made with `rsync --link-dest` against the
   previous snapshot, so unchanged files are hard links;
-- `db/<alias>.dump`, a `pg_dump -Fc` of each PostgreSQL database;
+- `db/<alias>.dump`, a `pg_dump -Fc` of each PostgreSQL database, made as its
+  owner (2.8);
 - `SNAPSHOT`, which records the instance, the release linked at the time, the
   label, the time, and for each database alias its name, owner role and
   extensions;
@@ -319,14 +322,14 @@ An app counts as a Django app if its release has `bin/<app_name>-manage`.
   `manage_env` defaults to `DJANGO_CONFIGURATION=Prod`.
 - The `databases` file is derived from the app's `DATABASES` setting, read
   with `manage shell -c`. It records, for each alias:
-  - for PostgreSQL (`postgresql` and `postgis` engines): the database name and
-    the owner role (`USER`);
+  - for PostgreSQL (`postgresql` and `postgis` engines): the database name,
+    the owner role (`USER`) and the port (`PORT`, default 5432);
   - for SQLite: the path; the file itself is covered by `var_dirs`.
 
   The file is refused if a PostgreSQL `HOST` is not local (empty,
-  `localhost`, `127.0.0.1`, `::1`, or a socket directory), if the owner role
-  does not exist, or if another instance's `databases` names the same
-  database.
+  `localhost`, `127.0.0.1`, `::1`, or a socket directory), if another
+  instance's `databases` names the same database, or if sepideploy cannot log
+  in to the database as its owner with the instance's `pgpass` (2.8).
 - `activate` runs `check` and `migrate`.
 - After a restore, sepideploy runs
   `<app_name>-manage post_restore --source <instance>` if the app defines that
@@ -334,6 +337,44 @@ An app counts as a Django app if its release has `bin/<app_name>-manage`.
   target's and to empty the outgoing mail queue.
 
 Other apps have no activation steps, and their snapshots contain files only.
+
+### 2.8 Database access
+
+sepideploy never connects to PostgreSQL as a superuser. Everything it does
+with a database (probing, dumping, restoring) it does as that database's
+owner role, the role the app itself uses. So a command for one instance can
+reach only that instance's databases: even a mistake, such as a staging
+`.env` that names production's database, ends at the login.
+
+- **Credentials:** the admin writes `<etc_root>/<instance>/pgpass`, a libpq
+  password file owned by root with mode `0600`, with one line per database
+  of the instance:
+
+  ```
+  localhost:5432:<database>:<owner role>:<password>
+  ```
+
+  The file belongs to the deployment, not to the app: sepideploy never reads
+  the app's `.env`. The password is the one in the app's own configuration.
+- **Connection:** sepideploy runs the PostgreSQL client tools as root, which
+  can read the file, over TCP to `localhost`:
+  `sudo env PGPASSFILE=<etc_root>/<instance>/pgpass pg_dump -h localhost -p <port> -U <owner> -d <database> …`.
+  PostgreSQL's default password authentication for `localhost` suffices; no
+  `pg_hba.conf` entry is needed.
+- **Two sources must agree:** the database inventory (from the app's
+  settings, 2.7) names the databases, and `pgpass` holds credentials only for
+  the instance's own. A database in the inventory without a working `pgpass`
+  login is refused while planning.
+- **What the owner can do:** dump its database; read its size and installed
+  extensions; drop what it owns (`DROP OWNED BY <owner>`) and restore a dump
+  as itself. It cannot create or drop databases, roles or extensions; these
+  stay with the admin (3.1).
+- **Extensions:** created once by the admin as superuser (e.g. PostGIS). The
+  extension and its configuration tables (such as `spatial_ref_sys`) are
+  owned by the superuser, so a restore neither drops nor recreates them.
+- **Limit:** objects in the database owned by a third role survive
+  `DROP OWNED BY <owner>` and can make a restore fail on a conflict. Django
+  apps do not create such objects.
 
 ## 3 Lifecycle
 
@@ -354,8 +395,16 @@ This section follows the order of a first deployment. Each step is a command
   contents.
 
 `prepare` can be run any number of times. It never writes unit files or nginx
-files. The admin writes `.env` and creates the PostgreSQL databases and
-roles.
+files. The admin writes `.env` and `pgpass` (2.8) and creates the PostgreSQL
+role, the database and its extensions, e.g.:
+
+```sh
+sudo -u postgres createuser --pwprompt <owner>
+sudo -u postgres createdb -O <owner> <database>
+sudo -u postgres psql -d <database> -c 'CREATE EXTENSION postgis' \
+    -c 'REVOKE CONNECT, TEMPORARY ON DATABASE "<database>" FROM PUBLIC' \
+    -c 'REVOKE CREATE ON SCHEMA public FROM PUBLIC'
+```
 
 ### 3.2 Installing a release
 
@@ -469,8 +518,8 @@ a previous release:
 
 `create-snapshot [--label L] [--stop]` takes a snapshot of an instance:
 
-- It dumps the databases first (`pg_dump -Fc` as `postgres`), then copies the
-  files, then writes `SHA256SUMS`.
+- It dumps the databases first (`pg_dump -Fc` as each database's owner, 2.8),
+  then copies the files, then writes `SHA256SUMS`.
 - By default the snapshot is taken while the instance runs; `--stop` stops
   the instance for the duration. Snapshots taken by `activate` and `restore-snapshot`
   are always taken with the instance stopped.
@@ -481,19 +530,18 @@ default the instance itself) into instance X:
 
 1. The restore is destructive, so the user confirms it (see 4.4). It is
    refused, leaving X untouched, if X's `databases` lacks an alias of S, if
-   an owner role is missing, or, with `--relink`, if S's release is not
-   installed.
+   sepideploy cannot log in to one of X's databases as its owner, if one of
+   them lacks an extension that S records, or, with `--relink`, if S's
+   release is not installed.
 2. sepideploy stops X and takes a `pre-restore` snapshot of X.
 3. It restores the files with `rsync -a --delete` from `S/files/` and sets
    their owner to `<user>`.
-4. For each alias of S, it restores into X's database of that alias:
-   - it drops the database (`WITH (FORCE)`) and creates it again, owned by
-     the owner role;
-   - it revokes `CONNECT` and `TEMPORARY` on it from `PUBLIC`;
-   - it creates S's extensions as superuser;
-   - it revokes `CREATE` on schema `public` from `PUBLIC`;
+4. For each alias of S, it restores into X's database of that alias, as its
+   owner (2.8); the database and its extensions stay:
+   - it drops everything the owner owns in it (`DROP OWNED BY <owner>`),
+     including tables that a failed migration created;
    - it runs
-     `pg_restore --no-owner --no-privileges --role=<owner> --exit-on-error -j 4 -L <list>`.
+     `pg_restore --no-owner --no-privileges --exit-on-error -j 4 -L <list>`.
      The list (`pg_restore -l | grep -v …`) leaves out `EXTENSION` and
      `COMMENT … EXTENSION` entries, `COMMENT … SCHEMA public`, and the
      `TABLE DATA` of extension configuration tables such as `spatial_ref_sys`.
@@ -691,6 +739,9 @@ The design guarantees the following:
   except uploads and `manage`. Probes only read.
 - Snapshot and restore take the databases from the `databases` file, not from
   the release, so they work even when the linked release is broken.
+- sepideploy connects to a database only as its owner, with the instance's
+  own `pgpass` (2.8), never as a superuser: a command for one instance
+  cannot read or change another instance's databases.
 
 The operations are written to produce only plans with these properties. The
 tests assert them on the actions of every test scenario (see 7.3):
@@ -846,8 +897,8 @@ the invariants of 4.5.
 | `manage`, `download-snapshot` | none                                                   | none (4.2)                                      |
 
 The probe items read: "releases" the `RELEASE` files; "units" `is-enabled` and
-`is-active`; "databases" the `databases` file, owner roles, extensions, sizes
-and free space; "`manage` of R" `shell -c` (for `DATABASES`), `check` and
+`is-active`; "databases" the `databases` file, and per database, logged in as
+its owner (2.8), its size and extensions, and the free space; "`manage` of R" `shell -c` (for `DATABASES`), `check` and
 `migrate --plan`; "`post_restore`" `manage help --commands`.
 
 ### 5.3 Configuration
@@ -934,8 +985,9 @@ a development dependency of the app (7.1).
   with `venv`. It needs no network access for installs.
 - The user sepideploy runs as on the target must have passwordless `sudo`
   there.
-- PostgreSQL must be local and reachable as `postgres` via `sudo`. The admin
-  creates the databases and owner roles.
+- PostgreSQL must be local and accept password logins over `localhost` (the
+  default). sepideploy never connects as a superuser (2.8); the admin creates
+  the roles, databases and extensions and writes `pgpass`.
 
 ### 6.2 Constraints
 

@@ -66,8 +66,9 @@ class State:
     units: dict[str, Unit] = field(default_factory=dict)
     manage: dict[str, tuple[int, str]] = field(default_factory=dict)
     db_sizes: dict[str, int] = field(default_factory=dict)
-    roles: set[str] = field(default_factory=set)
     extensions: dict[str, list[str]] = field(default_factory=dict)
+    pgpass: str = ""                # the instance's pgpass: "present", "missing", or "" (not probed)
+    logins: dict[str, dict] = field(default_factory=dict)   # database -> {owner, port, ok, error} (2.8)
     any_databases: dict[str, list[dict]] = field(default_factory=dict)
     du: int = 0
     df: dict[str, int] = field(default_factory=dict)
@@ -142,7 +143,9 @@ FIELDS: dict[str, tuple[str, Setter]] = {
     "unit": ("units", lambda st, f, c: st.units.__setitem__(f[0], Unit(f[1], f[2]))),
     "manage": ("manage", lambda st, f, c: st.manage.__setitem__(f[0], (num(f[1]), decode(f[2])))),
     "db": ("db_sizes", lambda st, f, c: st.db_sizes.__setitem__(f[0], num(f[1]))),
-    "role": ("roles", lambda st, f, c: st.roles.add(f[0])),
+    "pgpass": ("pgpass", lambda st, f, c: setattr(st, "pgpass", f[0])),
+    "login": ("logins", lambda st, f, c: st.logins.__setitem__(
+        f[0], {"owner": f[1], "port": f[2], "ok": f[3] == "0", "error": "" if f[3] == "0" else decode(f[4])})),
     "extension": ("extensions", lambda st, f, c: st.extensions.setdefault(f[0], []).append(f[1])),
     "anydb": ("any_databases", lambda st, f, c: st.any_databases.__setitem__(f[0], jdecode(f[1]) or [])),
     "du": ("du", lambda st, f, c: setattr(st, "du", num(f[0]))),
@@ -335,29 +338,44 @@ class Manage(Query):
 
 
 DATABASES_CODE = ("import json; from django.conf import settings; "
-                  "print(json.dumps({a: {k: d.get(k) or '' for k in ('ENGINE', 'NAME', 'USER', 'HOST')} "
+                  "print(json.dumps({a: {k: str(d.get(k) or '') for k in ('ENGINE', 'NAME', 'USER', 'HOST', 'PORT')} "
                   "for a, d in settings.DATABASES.items()}))")
 
 
 @dataclass(frozen=True)
-class Cluster(Query):
-    """PostgreSQL: database sizes, roles, extensions per database."""
+class Logins(Query):
+    """Log in to each database in the instance's pgpass as its owner (2.8): size, extensions.
+
+    No superuser: the credentials are the instance's own, so only its databases are reached.
+    """
+    instance: str
 
     def summary(self):
-        return "read PostgreSQL: databases and their sizes, roles, extensions"
+        return "log in to the instance's databases as their owners (pgpass): sizes, extensions"
 
     def render(self, c):
-        def psql(sql, db=False):
-            return sh(["psql", "-X", "-tA", *(["-d", var("n")] if db else []), "-c", sql], user="postgres")
-        sizes = psql("select datname || chr(9) || pg_database_size(datname) from pg_database where not datistemplate")
-        dbs = psql("select datname from pg_database where not datistemplate and datallowconn")
-        exts = psql("select extname from pg_extension where extname <> 'plpgsql'", db=True)
-        return ["if command -v psql >/dev/null; then",
-                f"    {sizes} 2>/dev/null | while IFS=$'\\t' read -r n s; do {emit('db', var('n'), var('s'))}; done",
-                f"    {psql('select rolname from pg_roles')} 2>/dev/null | while read -r r; do {emit('role', var('r'))}; done",
-                f"    for n in $({dbs} 2>/dev/null); do",
-                f"        {exts} 2>/dev/null | while read -r e; do {emit('extension', var('n'), var('e'))}; done",
+        f = lit(c.pgpass(self.instance))
+        n, u, p = var("n"), var("u"), var("p")
+
+        def psql(sql):
+            return (f'sudo env PGPASSFILE={f} psql -X -w -tA -h localhost -p "$p" -U "$u" -d "$n" '
+                    f'-c {lit(sql)} </dev/null')
+        return [f"if sudo test -f {f}; then",
+                f"    {emit('pgpass', 'present')}",
+                f"    sudo grep -v '^[[:space:]]*#' {f} | while IFS=: read -r h p n u rest; do",
+                '        [ -n "$n" ] && [ "$n" != "*" ] || continue',
+                '        [ "$p" = "*" ] || [ -z "$p" ] && p=5432',
+                f"        out=$({psql('select pg_database_size(current_database())')} 2>&1); rc=$?",
+                f"        {emit('login', n, u, p, var('rc'), dq(OUT_B64))}",
+                '        if [ "$rc" = 0 ]; then',
+                f"            {emit('db', n, dq('$out'))}",
+                # built-in extensions such as plpgsql have OIDs below 16384 (FirstNormalObjectId)
+                f"            {psql('select extname from pg_extension where oid >= 16384')} 2>/dev/null"
+                f" | while read -r e; do {emit('extension', n, var('e'))}; done",
+                "        fi",
                 "    done",
+                "else",
+                f"    {emit('pgpass', 'missing')}",
                 "fi"]
 
 

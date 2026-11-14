@@ -32,8 +32,8 @@ def timestamp(now: _dt.datetime | None = None) -> str:
 def standard_probe(c: Config, x: str | None = None) -> list[P.Query]:
     """Everything cheap about the app, its instances and the host, for every stage (4.2)."""
     queries: list[P.Query] = [P.Python(), P.Releases(), P.Instances(extra=x), P.Units(extra=x),
-                              P.AnyDatabases(), P.Cluster(), P.Incoming()]
-    return queries + ([P.Sizes(x)] if x else [])
+                              P.AnyDatabases(), P.Incoming()]
+    return queries + ([P.Logins(x), P.Sizes(x)] if x else [])
 
 
 def manage_queries(c: Config, x: str, release: str | None) -> list[P.Query]:
@@ -125,17 +125,35 @@ def databases_from_settings(c: Config, st: P.State, x: str) -> tuple[dict, ...]:
             if host not in LOCAL_HOSTS and not host.startswith("/"):
                 raise Refused(f"database {alias}: host {host!r} is not local")
             owner = d.get("USER", "")
-            if owner not in st.roles:
-                raise Refused(f"database {alias}: owner role {owner!r} does not exist")
             for other, dbs in st.any_databases.items():
                 if other != x and any(o.get("name") == d["NAME"] for o in dbs):
                     raise Refused(f"database {d['NAME']} is used by instance {other}")
-            result.append({"alias": alias, "engine": "postgresql", "name": d["NAME"], "owner": owner})
+            entry = {"alias": alias, "engine": "postgresql", "name": d["NAME"], "owner": owner,
+                     "port": str(d.get("PORT") or "5432")}
+            check_login(c, st, x, entry)
+            result.append(entry)
         elif "sqlite" in engine:
             result.append({"alias": alias, "engine": "sqlite", "path": d.get("NAME", "")})
         else:
             raise Refused(f"database {alias}: engine {engine} is not supported")
     return tuple(result)
+
+
+def check_login(c: Config, st: P.State, x: str, d: dict) -> None:
+    """sepideploy works on a database only as its owner, with the instance's pgpass (2.8)."""
+    pgpass, port = c.pgpass(x), d.get("port") or "5432"
+    line = f"localhost:{port}:{d['name']}:{d['owner']}:<password>"
+    if st.pgpass == "missing":
+        raise Refused(f"{pgpass} does not exist; the admin writes it (mode 0600) with the line\n  {line}")
+    login = st.logins.get(d["name"])
+    if login is None:
+        raise Refused(f"{pgpass} has no line for database {d['name']}; add\n  {line}")
+    if (login["owner"], login["port"]) != (d["owner"], port):
+        raise Refused(f"{pgpass} logs in to {d['name']} as {login['owner']} on port {login['port']}, "
+                      f"but the database is {d['owner']}'s on port {port}")
+    if not login["ok"]:
+        raise Refused(f"cannot log in to {d['name']} as {d['owner']} with {pgpass}:\n"
+                      f"  {login['error'].strip() or 'no output'}")
 
 
 def pg(dbs) -> tuple[dict, ...]:
@@ -172,6 +190,8 @@ def snapshot(c: Config, st: P.State, x: str, *, label: str = "manual", stop: boo
     dbs = inst.databases or ()
     if not stop and any(d.get("engine") == "sqlite" for d in dbs):
         raise Refused("the instance uses SQLite; take the snapshot with --stop")
+    for d in pg(dbs):
+        check_login(c, st, x, d)
     acts: list[A.Action] = []
     active = active_units(c, st, x)
     if stop and active:
@@ -287,13 +307,18 @@ def restore_actions(c: Config, st: P.State, x: str, source: str, sid: str,
     if snap is None or snap.record is None:
         raise Refused(f"snapshot {sid} of {source} not found")
     target_dbs = {d["alias"]: d for d in pg(st.instance(x).databases)}
+    for t in target_dbs.values():       # the pre-restore snapshot covers all of them
+        check_login(c, st, x, t)
     restore_dbs = []
     for d in snap.record.get("databases", []):
         t = target_dbs.get(d["alias"])
         if t is None:
             raise Refused(f"{x} has no database for alias {d['alias']}")
-        if t["owner"] not in st.roles:
-            raise Refused(f"owner role {t['owner']} does not exist")
+        missing = [e for e in d.get("extensions", []) if e not in st.extensions.get(t["name"], [])]
+        if missing:     # the owner cannot create extensions; the admin does, as superuser (2.8)
+            creates = " ".join(f"-c 'CREATE EXTENSION \"{e}\"'" for e in missing)
+            raise Refused(f"database {t['name']} lacks the extension(s) {', '.join(missing)} of the snapshot; "
+                          f"the admin creates them:\n  sudo -u postgres psql -d {t['name']} {creates}")
         restore_dbs.append({**t, "extensions": d.get("extensions", [])})
     rel = snap.record.get("release")
     if relink and (not rel or not st.releases.get(rel)):

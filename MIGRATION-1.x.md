@@ -20,7 +20,10 @@ For each app:
 
 Then for each instance, one at a time:
 
-3. Run `prepare`.
+3. Run `prepare`, then write `<etc_root>/<instance>/pgpass` (SPEC 2.8) with
+   the database name, owner role and password the instance's `.env`
+   already uses. 1.x needed no such file; 2.0 refuses to snapshot or
+   restore without it.
 4. `activate` a new release. To keep the running code instead, create the
    release `legacy` by hand (see below), then run `activate --release legacy`.
 5. The instance already has a server block from 1.x, so step 4 keeps it and

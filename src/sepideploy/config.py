@@ -55,6 +55,10 @@ class Config:
     def etc_dir(self, instance: str) -> str:
         return f"{self.etc_root}/{instance}"
 
+    def pgpass(self, instance: str) -> str:
+        """The instance's database credentials, written by the admin (2.8)."""
+        return f"{self.etc_dir(instance)}/pgpass"
+
     def snapshots_dir(self, instance: str) -> str:
         return f"{self.instance_dir(instance)}/snapshots"
 
