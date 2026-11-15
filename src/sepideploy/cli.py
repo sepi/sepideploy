@@ -258,7 +258,7 @@ def install_stage(ctx: Context, x: str, args, *, prepare: bool = False, number=N
         p = O.install(c, st, built, overwrite=args.overwrite, release_id=rid.id, sha=rid.sha,
                       dirty=rid.dirty, ts=ts)
         if prepare:
-            p.actions.insert(0, A.PrepareDirectories(x))
+            p.actions[:0] = O.prepare(c, x).actions
         return p
 
     return Stage("install", x, O.probe_install(c), plan, build_step, number, facts=INSTALL_FACTS,

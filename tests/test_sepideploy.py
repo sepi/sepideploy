@@ -799,13 +799,14 @@ class PrepareFilesTest(unittest.TestCase):
     stubbed (chown and chgrp do nothing, everything else runs as the test user)."""
 
     def run_prepare(self, d: str) -> Config:
-        c = config(**{k: f"{d}/{k}" for k in ("lib_root", "etc_root", "var_root", "log_root",
-                                               "systemd_root", "nginx_root")})
+        c = config(env_secrets=("DJANGO_SECRET_KEY",),
+                   **{k: f"{d}/{k}" for k in ("lib_root", "etc_root", "var_root", "log_root",
+                                              "systemd_root", "nginx_root")})
         bin_dir = Path(d, "bin")
         bin_dir.mkdir(exist_ok=True)
         (bin_dir / "sudo").write_text('#!/bin/bash\ncase "$1" in chown|chgrp) exit 0;; esac\nexec "$@"\n')
         (bin_dir / "sudo").chmod(0o755)
-        text = render.script([], [A.PrepareDirectories(X)], c)
+        text = render.script([], O.prepare(c, X).actions, c)
         r = subprocess.run(["bash", "-c", text], capture_output=True, text=True,
                            env={"PATH": f"{bin_dir}:/usr/bin:/bin"})
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -818,7 +819,7 @@ class PrepareFilesTest(unittest.TestCase):
             (etc / ".env").write_text("DJANGO_SECRET_KEY=admin's\n")
             (etc / ".env").chmod(0o644)
             c = self.run_prepare(d)
-            self.assertEqual((etc / ".env").read_text(), "DJANGO_SECRET_KEY=admin's\n")
+            self.assertEqual((etc / ".env").read_text(), "DJANGO_SECRET_KEY=admin's\n")   # kept
             self.assertEqual((etc / ".env").stat().st_mode & 0o777, 0o640)
             pgpass = Path(c.pgpass(X))
             self.assertIn("localhost:5432:<database>:<owner role>:<password>", pgpass.read_text())
@@ -828,8 +829,37 @@ class PrepareFilesTest(unittest.TestCase):
             self.assertEqual(pgpass.read_text(), "localhost:5432:db:owner:secret\n")
 
     def test_existence_is_tested_as_root(self):
-        text = "\n".join(A.PrepareDirectories(X).render(C))
+        text = "\n".join(A.PrepareConfigFiles(X).render(C))
         self.assertIn(f"sudo test -e /usr/local/etc/django/{X}/.env || sudo install -m 0640", text)
+
+    def test_secrets_are_generated_on_the_server_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = self.run_prepare(d)
+            env = Path(c.env_file(X))
+            lines = [l for l in env.read_text().splitlines() if l.startswith("DJANGO_SECRET_KEY=")]
+            self.assertEqual(len(lines), 1)
+            key = lines[0].split("=", 1)[1]
+            self.assertGreaterEqual(len(key), 50)
+            self.assertRegex(key, r"^[A-Za-z0-9_-]+$")
+            self.assertNotIn(key, render.script([], O.prepare(c, X).actions, c))
+            self.run_prepare(d)                             # again: the key stays
+            self.assertEqual([l for l in env.read_text().splitlines() if l.startswith("DJANGO_SECRET_KEY=")],
+                             lines)
+        with tempfile.TemporaryDirectory() as d2:
+            other = Path(self.run_prepare(d2).env_file(X)).read_text()
+            self.assertNotIn(key, other)                     # every instance its own
+
+    def test_prepare_plan_and_update(self):
+        self.assertEqual([type(a).__name__ for a in O.prepare(C, X).actions],
+                         ["PrepareDirectories", "PrepareConfigFiles"])
+        c = config(env_secrets=("DJANGO_SECRET_KEY",))
+        self.assertEqual(O.prepare(c, X).actions[-1].summary(),
+                         "fill DJANGO_SECRET_KEY in .env with a random value, if it has none")
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "pyproject.toml").write_text('[project]\nname = "myapp"\n[tool.sepideploy]\n'
+                                                 'env_secrets = ["DJANGO_SECRET_KEY", "not a name"]\n')
+            with self.assertRaisesRegex(ConfigError, "not variable names: not a name"):
+                load(d)
 
     def test_readable_pgpass_is_refused(self):
         st = state()

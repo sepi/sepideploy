@@ -77,7 +77,7 @@ class PrepareDirectories(Action):
     instance: str
 
     def summary(self):
-        return "prepare instance directories, .env and pgpass"
+        return "prepare instance directories"
 
     def render(self, c):
         i = self.instance
@@ -98,14 +98,54 @@ class PrepareDirectories(Action):
             path = f"{c.instance_dir(i)}/{d}"
             lines += [sh(["mkdir", "-p", path]), sh(["chown", f"{c.user}:{c.user}", path]),
                       sh(["chmod", "g+rwx,o-rwx", path])]
-        # The admin's files (3.1): created if missing, never overwritten; their rights always set.
-        for path, owner, mode, header in ((f"{etc}/.env", f"root:{c.user}", "0640", ENV_HEADER),
+        return lines
+
+
+@dataclass(frozen=True)
+class PrepareConfigFiles(Action):
+    """The admin's files (3.1): created if missing, never overwritten; their rights always set."""
+    instance: str
+
+    def summary(self):
+        return "prepare .env and pgpass: create them if missing, set their rights"
+
+    def render(self, c):
+        i = self.instance
+        lines = []
+        for path, owner, mode, header in ((c.env_file(i), f"root:{c.user}", "0640", ENV_HEADER),
                                           (c.pgpass(i), "root:root", "0600", PGPASS_HEADER)):
             create = write_file(path, header.format(instance=i), mode)
             # `sudo test`: the ssh user cannot look into the etc directory (o-rwx)
             lines += [f"{sh(['test', '-e', path])} || {create[0]}", *create[1:],
                       sh(["chown", owner, path]), sh(["chmod", mode, path])]
         return lines
+
+
+@dataclass(frozen=True)
+class FillSecrets(Action):
+    """`env_secrets`: a random value for each variable that .env has no line for (3.1).
+
+    The value is generated on the server while the script runs, so it appears neither
+    in the script nor in its output; an existing value is never replaced.
+    """
+    instance: str
+    names: tuple[str, ...]
+
+    def summary(self):
+        return f"fill {', '.join(self.names)} in .env with a random value, if it has none"
+
+    def render(self, c):
+        env = c.env_file(self.instance)
+        lines = []
+        for name in self.names:
+            # a leading newline, in case the admin's last line has none
+            code = f'import secrets; print("\\n{name}=" + secrets.token_urlsafe(50))'
+            lines.append(f"{sh(['grep', '-q', f'^{name}=', env])} || "
+                         f"{sh(['python3', '-c', code], user=None)} | {sh(['tee', '-a', env])} >/dev/null")
+        return lines
+
+    def requires(self):
+        return ("python3",)
 
 
 @dataclass(frozen=True)

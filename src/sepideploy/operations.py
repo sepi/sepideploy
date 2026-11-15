@@ -63,7 +63,11 @@ def probe_cleanup(c: Config, instances: list[str] | None = None) -> list[P.Query
 # ---------------------------------------------------------------- prepare
 
 def prepare(c: Config, x: str) -> A.Plan:
-    return A.Plan([A.PrepareDirectories(x)])
+    """3.1; also the start of update's first stage."""
+    acts: list[A.Action] = [A.PrepareDirectories(x), A.PrepareConfigFiles(x)]
+    if c.env_secrets:
+        acts.append(A.FillSecrets(x, c.env_secrets))
+    return A.Plan(acts)
 
 
 # ---------------------------------------------------------------- install

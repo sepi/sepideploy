@@ -399,6 +399,11 @@ This section follows the order of a first deployment. Each step is a command
   rights every time: `.env` `root:<user>` `0640` (the app reads it, no one
   else), `pgpass` `root:root` `0600` (libpq ignores a password file that
   others can read). It never changes their contents.
+- For each variable in `env_secrets` (e.g. `DJANGO_SECRET_KEY`) that `.env`
+  has no line for, it appends one with a random value
+  (`secrets.token_urlsafe(50)`), generated on the server while the script
+  runs: the value appears neither in the script nor in its output, every
+  instance gets its own, and an existing value is never replaced.
 
 `prepare` can be run any number of times. It never writes unit files or nginx
 files. The admin fills in `.env` and `pgpass` (2.8), e.g. with `sudoedit`,
@@ -681,6 +686,8 @@ commands and the disk space it needs on the target):
 | Action                                                            | Shown as                                                                               | Destructive           | Undo                                                    |
 |-------------------------------------------------------------------|----------------------------------------------------------------------------------------|-----------------------|---------------------------------------------------------|
 | `PrepareDirectories(instance)`                                    | prepare instance directories                                                           | no                    |                                                         |
+| `PrepareConfigFiles(instance)`                                    | prepare .env and pgpass: create them if missing, set their rights                     | no                    |                                                         |
+| `FillSecrets(instance, names)`                                    | fill NAMES in .env with a random value, if it has none                                 | no                    |                                                         |
 | `InstallRelease(release, wheels, overwrite, …)`                   | install release R (n wheels); with `overwrite`: reinstall release R                    | with `overwrite`      | restore `.old`, start the stopped instances             |
 | `Delete(paths, what)`                                             | delete release R (unused), delete snapshot …, delete upload leftovers in incoming/ (n) | yes, except leftovers |                                                         |
 | `SaveDatabaseInventory(instance, databases)`                      | save database inventory (used by snapshots): alias → name                              | no                    |                                                         |
@@ -927,6 +934,7 @@ machine-specific values such as `install_host`.
 | `keep_snapshots`          | `10`                               | automatic snapshots kept per instance                                                    |
 | `protected_instances`     | `[]`                               | instances that refuse destructive plans (4.4)                                            |
 | `extra_pip_args`          | `[]`                               | appended to every pip call                                                               |
+| `env_secrets`             | `[]`                               | `.env` variables `prepare` fills with a random value, e.g. `["DJANGO_SECRET_KEY"]` (3.1) |
 | `https_proxy`, `no_proxy` | none                               | written to the instance's `environment`                                                  |
 
 ### 5.4 Files

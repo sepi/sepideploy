@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -29,6 +30,7 @@ class Config:
     keep_snapshots: int = 10
     protected_instances: tuple[str, ...] = ()
     extra_pip_args: tuple[str, ...] = ()
+    env_secrets: tuple[str, ...] = ()   # .env variables prepare fills with a random value (3.1)
     https_proxy: str | None = None
     no_proxy: str | None = None
     project_dir: str = "."
@@ -54,6 +56,9 @@ class Config:
 
     def etc_dir(self, instance: str) -> str:
         return f"{self.etc_root}/{instance}"
+
+    def env_file(self, instance: str) -> str:
+        return f"{self.etc_dir(instance)}/.env"
 
     def pgpass(self, instance: str) -> str:
         """The instance's database credentials, written by the admin (2.8)."""
@@ -90,7 +95,7 @@ class Config:
         return {"DJANGO_INSTANCE": instance, **{k: str(v) for k, v in self.manage_env.items()}}
 
 
-_TUPLE_KEYS = {"var_dirs", "protected_instances", "extra_pip_args"}
+_TUPLE_KEYS = {"var_dirs", "protected_instances", "extra_pip_args", "env_secrets"}
 
 
 def _read_toml(path: Path) -> dict:
@@ -119,5 +124,8 @@ def load(project_dir: str | Path = ".") -> Config:
         raise ConfigError(f"unknown configuration keys: {', '.join(sorted(unknown))}")
     for key in _TUPLE_KEYS & set(values):
         values[key] = tuple(values[key])
+    bad = [n for n in values.get("env_secrets", ()) if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n)]
+    if bad:
+        raise ConfigError(f"env_secrets: not variable names: {', '.join(bad)}")
     values["project_dir"] = str(project_dir)
     return Config(**values)
