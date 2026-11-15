@@ -36,6 +36,7 @@ class Context:
     show_script: bool = False       # also print the probe and the script
     style: Style = PLAIN            # the screen's style (4.7)
     banner: bool = True             # the version line is still to be shown (once per command)
+    confirm_each: bool = False      # update --confirm-each: ask before every stage (4.7)
 
 
 @dataclass
@@ -70,10 +71,13 @@ def plural(n: int, word: str) -> str:
 
 
 def confirm(ctx: Context, x: str, plan: A.Plan, ask: Callable[[str], str] = input,
-            report: Report | None = None) -> None:
-    """CONFIRM: last before running, only for plans with destructive actions (4.7)."""
+            report: Report | None = None, chapter: str | None = None) -> None:
+    """CONFIRM: last before running, for plans with destructive actions, and with
+    --confirm-each for every stage (4.7)."""
     n = len(plan.destructive)
     if not n:
+        if ctx.confirm_each and not ctx.dry_run:
+            confirm_stage(ctx, plan, ask, report or Report(ctx.style), chapter)
         return
     r = report or Report(ctx.style)
     what = plural(n, "destructive action") + " (! above)"
@@ -93,6 +97,19 @@ def confirm(ctx: Context, x: str, plan: A.Plan, ask: Callable[[str], str] = inpu
     r.line("Type the instance name to run the plan; anything else aborts.")
     if ask(r.prompt(x)).strip() != x:
         r.result(False, "ABORTED", "nothing was changed")
+        raise Aborted("not confirmed")
+
+
+def confirm_stage(ctx: Context, plan: A.Plan, ask: Callable[[str], str], r: Report,
+                  chapter: str | None) -> None:
+    """--confirm-each for a stage without destructive actions: a plain yes."""
+    which = f"stage {chapter.split(' ', 1)[0]}" if chapter else "this stage"
+    covers = "the plan" + (" and the script above" if ctx.show_script else " above")
+    r.section("confirm")
+    r.line(f"--confirm-each: run {which}, as in {covers}?")
+    r.line("Type yes to run it; anything else stops here.")
+    if ask(r.prompt("yes")).strip() != "yes":
+        r.result(False, "STOPPED", "this stage and the following ones did not run; earlier ones did")
         raise Aborted("not confirmed")
 
 
@@ -162,7 +179,7 @@ def stage_document(ctx: Context, stage: Stage, r: Report) -> A.Plan:
     text = render.script(header, plan.actions, ctx.config)
     if ctx.show_script:
         r.script("script", f"{name}.sh — " + ("not run (dry run)" if ctx.dry_run else "runs next"), text)
-    confirm(ctx, stage.instance, plan, report=r)
+    confirm(ctx, stage.instance, plan, report=r, chapter=stage.chapter)
     if ctx.dry_run:
         r.result(True, "DRY RUN", "nothing was uploaded or run", tone="yellow")
         return plan
@@ -540,6 +557,8 @@ def parser() -> argparse.ArgumentParser:
         build_options(s)
         if name == "update":
             no_snapshot(s)
+            s.add_argument("--confirm-each", action="store_true",
+                           help="show each stage's final plan and ask before running it")
         s.add_argument("--overwrite", action="store_true",
                        help="reinstall a release that exists from another commit or would be built "
                             "from a dirty tree (stops the instances running it meanwhile)")
@@ -579,8 +598,10 @@ def main(argv: list[str] | None = None) -> int:
         extra = shlex.split(getattr(args, "extra_pip_args", "") or "")
         if extra:
             c = dataclasses.replace(c, extra_pip_args=tuple(extra))
+        if args.yes and getattr(args, "confirm_each", False):
+            raise ConfigError("--yes and --confirm-each contradict each other")
         ctx = Context(c, Transport(c.install_host), args.dry_run, args.yes, show_script=args.script,
-                      style=screen_style(args.color))
+                      style=screen_style(args.color), confirm_each=getattr(args, "confirm_each", False))
         COMMANDS[args.command](ctx, getattr(args, "instance", None) or c.app_name, args)
     except Aborted:
         return 2

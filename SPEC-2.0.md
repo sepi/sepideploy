@@ -836,10 +836,15 @@ the report module prints during a stage.
    goes back").
 8. **SCRIPT** (only with `--script`): the script that the plan renders to,
    framed by rules like the probe, unindented so it can be copied.
-9. **CONFIRM** (only for plans with destructive actions): it names what the
+9. **CONFIRM** (for plans with destructive actions, or with `--confirm-each`): it names what the
    confirmation covers (the destructive actions and, with `--script`, the
    script shown above) and asks for the instance's name. A dry run says that
    a real run will ask; `--yes` and `protected_instances` say what they did.
+   With `update --confirm-each`, every stage asks before it runs, after its
+   final plan: a stage with destructive actions as above, any other for a
+   plain `yes`. Stopping leaves the earlier stages done and the rest not run.
+   `--yes` and `--confirm-each` are refused together.
+
 10. **RUN** (only a real run): the uploads, then the script's output, each line
    behind a gutter `│ `. The script echoes each action's summary before its
    commands, so the output reads like the plan.
@@ -938,7 +943,7 @@ script, also before a real run) and `--yes` (4.4).
 | `restore-snapshot S [--from Y] [--relink]`                          | restores snapshot S (of Y, default the instance)                       | 3.5 |
 | `download-snapshot S`, `upload-snapshot F`                          | moves snapshots between server and developer's machine                 | 3.5 |
 | `cleanup`                                                           | deletes old releases, snapshots, `incoming/` leftovers                 | 3.6 |
-| `update`                                                            | `prepare` + `install` + `activate` + `cleanup`                         | 3.7 |
+| `update [--confirm-each]`                                           | `prepare` + `install` + `activate` + `cleanup`                         | 3.7 |
 | `restart`                                                           | restarts the instance's main service                                   |     |
 | `manage -- <args>`                                                  | runs `<app_name>-manage` of the current release against the instance   | 2.7 |
 | `status`                                                            | releases; per instance links, units and their state                    |     |

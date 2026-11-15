@@ -940,6 +940,38 @@ class ConfirmTest(unittest.TestCase):
         _, out, _ = self.run_confirm(dry_run=True, show_script=True)
         self.assertIn("1 destructive action (! above), and the script above; a real run asks", out)
 
+    def run_confirm_each(self, answer, dry_run=False):
+        from sepideploy import cli
+        ctx = cli.Context(C, None, dry_run, False, confirm_each=True)
+        asked, out = [], io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                cli.confirm(ctx, X, A.Plan([A.RestartInstance(X)]), ask=lambda p: asked.append(p) or answer,
+                            chapter="2/3 activate")
+                result = "ok"
+            except cli.Aborted:
+                result = "stopped"
+        return result, out.getvalue(), asked
+
+    def test_confirm_each_asks_for_yes(self):
+        result, out, asked = self.run_confirm_each("yes")
+        self.assertEqual((result, asked), ("ok", ["  yes: "]))
+        self.assertIn("--confirm-each: run stage 2/3, as in the plan above?", out)
+        result, out, _ = self.run_confirm_each("y")
+        self.assertEqual(result, "stopped")
+        self.assertIn("✘ STOPPED — this stage and the following ones did not run; earlier ones did", out)
+        result, _, asked = self.run_confirm_each(None, dry_run=True)
+        self.assertEqual((result, asked), ("ok", []))           # a dry run asks nothing
+
+    def test_confirm_each_contradicts_yes(self):
+        from sepideploy import cli
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "pyproject.toml").write_text('[project]\nname = "myapp"\n')
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = cli.main(["--yes", "--project", d, "update", "-i", X, "--confirm-each"])
+        self.assertEqual(rc, 2)
+        self.assertIn("contradict", err.getvalue())
+
     def test_wrong_name_aborts(self):
         result, out, _ = self.run_confirm(answer="staging")
         self.assertEqual(result, "aborted")
