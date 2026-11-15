@@ -14,6 +14,7 @@ import io
 import json
 import re
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,48 +48,83 @@ def b64(s: str) -> str:
     return base64.b64encode(s.encode()).decode()
 
 
+def frame(tag: str, out: str | bytes = "", rc: int = 0, err: str = "") -> str:
+    """One command's result as the probe's q prints it (4.8)."""
+    data = out.encode() if isinstance(out, str) else out
+    return (f"@cmd {tag}\tfixture\n@stdout {base64.b64encode(data).decode()}\n"
+            f"@stderr {base64.b64encode(err.encode()).decode()}\n@rc {rc}\n@end {tag}\n")
+
+
+def tar(files: dict[str, str]) -> bytes:
+    """A `tar -cP` of the given absolute paths and contents."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        for path, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo(path)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+NO_SUCH = "No such file or directory"
+
+
 def probe_output(*, current=None, previous=None, units_file=None, unit_states=None,
                  databases=None, snapshots=None, releases=("v1-py311", "v2-py311"),
                  server_block=False, snippet=False, include=False, manage=True, login="0",
                  migrate_plan="Planned operations:\nalerts.0012_x\n    Add field\n") -> str:
-    lines = ["python\t3 11 x86_64 2.36"]
+    """The probe's output for one instance X, as frames, from a description of the server."""
+    rd, d = C.releases_dir, C.instance_dir(X)
+    out = [frame("python", "3 11 x86_64 2.36\n"),
+           frame("releases.dirs", "".join(f"{r}\n" for r in releases))]
+    files = {}
     for r in releases:
-        rec = json.dumps({"id": r, "sha": "a" * 40, "installed": f"2026111{len(r) % 9}T000000Z"})
-        lines.append(f"release\t{r}\t{b64(rec)}")
-        lines += [f"release.unit\t{r}\t{u}" for u in UNITS]
-        lines.append(f"release.nginx\t{r}\t{b64(NGINX)}")
-        lines.append(f"release.manage\t{r}")
-    lines.append(f"instance\t{X}")
-    if current:
-        lines.append(f"instance.current\t{X}\t{C.release_dir(current)}")
-    for ts, r in (previous or {}).items():
-        lines.append(f"instance.previous\t{X}\t{ts}\t{C.release_dir(r)}")
+        files[f"{rd}/{r}/RELEASE"] = json.dumps({"id": r, "sha": "a" * 40,
+                                                 "installed": f"2026111{len(r) % 9}T000000Z"})
+        files[f"{rd}/{r}/nginx.conf"] = NGINX
+        files.update({f"{rd}/{r}/units/{u}": "" for u in UNITS})
+    out += [frame("releases.files", tar(files)),
+            frame("releases.manage", "".join(f"{r}/bin/{APP}-manage\n" for r in releases))]
+    links = [f"{d}\tcurrent-release\t{C.release_dir(current)}"] if current else []
+    links += [f"{d}\tprevious-release-{ts}\t{C.release_dir(r)}" for ts, r in (previous or {}).items()]
+    out.append(frame("instances.links", "".join(l + "\n" for l in links)))
+    inst_files = {}
     if units_file is not None:
-        lines.append(f"instance.units\t{X}\t{b64(chr(10).join(units_file))}")
+        inst_files[f"{d}/units"] = "\n".join(units_file)
     if databases is not None:
-        lines.append(f"instance.databases\t{X}\t{b64(json.dumps(databases))}")
+        inst_files[f"{d}/databases"] = json.dumps(databases)
+    out.append(frame("instances.files", tar(inst_files)))
+    nginx = ([f"{C.nginx_root}/sites-available\t{X}"] if server_block else []) + \
+            ([f"{C.nginx_root}/sepideploy\t{X}.conf"] if snippet else [])
+    out.append(frame("instances.nginx", "".join(l + "\n" for l in nginx)))
+    out.append(frame("instances.include", f"{C.site_available(X)}:include {C.snippet(X)}\n", 0)
+               if include else frame("instances.include", "", 1))
+    snaps = snapshots or {}
+    out += [frame("snapshots.sizes", "".join(f"1500000\t{C.snapshots_dir(X)}/{sid}\n" for sid in snaps)),
+            frame("snapshots.records", tar({f"{C.snapshots_dir(X)}/{sid}/SNAPSHOT": json.dumps(rec)
+                                            for sid, rec in snaps.items()}))]
     for name, (enabled, active) in (unit_states or {}).items():
-        lines.append(f"unit\t{name}\t{enabled}\t{active}")
-    for flag, on in (("server_block", server_block), ("snippet", snippet), ("include", include)):
-        if on:
-            lines.append(f"instance.{flag}\t{X}")
-    if manage:
-        lines += [f"manage\tdatabases\t0\t{b64('some warning' + chr(10) + DATABASES_OUT)}",
-                  f"manage\tcheck\t0\t{b64('System check identified no issues')}",
-                  f"manage\tmigrate_plan\t0\t{b64(migrate_plan)}",
-                  f"manage\tcommands\t0\t{b64('check' + chr(10) + 'post_restore')}"]
+        out += [frame(f"unit.enabled:{name}", enabled + "\n", 0 if enabled == "enabled" else 1),
+                frame(f"unit.active:{name}", active + "\n", 0 if active == "active" else 3)]
+    results = {"databases": "some warning\n" + DATABASES_OUT, "check": "System check identified no issues",
+               "migrate_plan": migrate_plan, "commands": "check\npost_restore"}
+    for name, text in results.items():
+        out.append(frame(f"manage.bin:{name}", "", 0 if manage else 1))
+        if manage:
+            out.append(frame(f"manage:{name}", text))
     if login is None:
-        lines.append("pgpass\tmissing")
+        out.append(frame("pgpass.mode", "", 1, f"stat: cannot stat '{C.pgpass(X)}': {NO_SUCH}"))
     else:
-        lines += ["pgpass\tpresent", "pgpass.mode\t600",
-                  f"login\tmyapp_staging\tmyapp_staging\t5432\t{login}\t"
-                  + (b64("1000000") if login == "0" else b64("FATAL:  password authentication failed"))]
-        if login == "0":
-            lines += ["db\tmyapp_staging\t1000000", "extension\tmyapp_staging\tpostgis"]
-    lines += ["du\t500000", f"df\t{C.var_root}\t99999999999"]
-    for sid, rec in (snapshots or {}).items():
-        lines.append(f"instance.snapshot\t{X}\t{sid}\t1500000\t{b64(json.dumps(rec))}")
-    return "\n".join(lines) + "\n"
+        out.append(frame("pgpass.mode", "600\n"))
+        out.append(frame("login:myapp_staging:myapp_staging:5432", "1000000\npostgis\n")
+                   if login == "0" else
+                   frame("login:myapp_staging:myapp_staging:5432", "", int(login),
+                         "psql: error: FATAL:  password authentication failed"))
+    out += [frame("sizes.du", f"250000\t{d}/db\n250000\t{d}/media\n500000\ttotal\n"),
+            frame("sizes.df", "      Avail\n99999999999\n99999999999\n"),
+            frame("incoming", "")]
+    return "".join(out) + "@done\n"
 
 
 QUERIES = O.probe_instance(C, X, "v2-py311")
@@ -205,29 +241,36 @@ class ProbeTest(unittest.TestCase):
                 + O.probe_install(C) + O.probe_cleanup(C, [X]))
 
     def test_probe_scripts_parse_as_bash(self):
-        text = render.probe(self.all_queries(), C)
+        text = P.render_probe(self.all_queries(), C)
         self.assertTrue(bash_syntax_ok(text), text)
 
     def test_probes_are_read_only(self):
-        """Every command word in a probe is on the allowlist (4.3)."""
-        allowed = {"printf", "python3", "cat", "basename", "dirname", "readlink", "sort", "find", "du",
-                   "df", "tail", "cut", "base64", "grep", "systemctl", "psql", "command", "true",
-                   "sudo", "env", "for", "do", "done", "if", "then", "else", "fi", "while", "read",
-                   "case", "esac", "[", "{", "}", "continue", "out=$(sudo", "t=$(readlink",
-                   "id=$(basename"}
-        manage_bin = C.manage_bin("")
-        text = render.probe(self.all_queries(), C)
-        for line in text.splitlines():
+        """Every command of a probe is on the allowlist (4.3, 4.8)."""
+        allowed = {"python3", "find", "bash", "test", "grep", "systemctl", "df", "du", "stat", "psql"}
+        text = P.render_probe(self.all_queries(), C)
+        self.assertTrue(text.startswith(P.PREAMBLE))
+        body = text[len(P.PREAMBLE):]
+        for line in body.splitlines():
             line = line.strip()
-            if not line or line.startswith("#") or line.startswith("d=") or line.startswith("x=") \
-                    or line.startswith("out=") or line.startswith("t=$(readlink"):
+            if not line or line.startswith("#"):
                 continue
             first = line.split()[0]
-            self.assertIn(first, allowed, line)
-        for verb in (" rm ", " mv ", " ln ", " install ", " chmod ", " chown ", " tee ", "migrate --no-input"):
-            self.assertNotIn(verb, text)
-        # output redirections only to /dev/null (quoted SQL like "<>" is no redirection)
-        code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+            self.assertIn(first, {"q", "for", "do", "done", "while", "[", "d=" + render.word(C.var_root) + '/"$x"',
+                                  "echo"}, line)
+            if " q " in f" {line} ":
+                words = line.split(" q ", 1)[1].split() if not line.startswith("q ") else line.split()[1:]
+                cmd = words[1:]                         # after the tag
+                while cmd and (cmd[0] in ("sudo", "env", "-u", C.user) or "=" in cmd[0]):
+                    cmd = cmd[1:]
+                self.assertTrue(cmd and (cmd[0] in allowed or cmd[0].endswith(f"/{APP}-manage")), line)
+        for verb in (" rm ", " mv ", " ln ", " install ", " chmod ", " chown ", " tee ", "tar -x",
+                     "migrate --no-input"):
+            self.assertNotIn(verb, body)
+        self.assertIn("tar -cP", body)
+        # var_root may hold private directories: listed as root
+        self.assertIn(f"q instances.links sudo find {C.var_root} ", body)
+        self.assertIn("q instances.files sudo bash -o pipefail", body)
+        code = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
         unquoted = re.sub(r"'[^']*'", "''", code)
         self.assertEqual(re.findall(r"(?<![0-9&<])>(?!/dev/null|&2)", unquoted), [])
         for q in self.all_queries():
@@ -251,15 +294,22 @@ class ProbeTest(unittest.TestCase):
             (inst / "units").write_text(MAIN + "\n")
             (inst / "databases").write_text(json.dumps([PG_DB]))
             Path(c.incoming_dir("v3-py311")).mkdir(parents=True)
-            queries = [P.Releases(), P.Instances(), P.AnyDatabases(), P.Incoming()]
-            fakebin = Path(d, "bin")                    # a sudo that refuses: never the real one
+            snap = Path(c.snapshots_dir(X), "20261101T000000Z-manual")
+            snap.mkdir(parents=True)
+            (snap / "SNAPSHOT").write_text(json.dumps({"release": "v1-py311", "databases": [PG_DB]}))
+            other = Path(c.instance_dir("other.example.org"))   # another app's instance
+            other.mkdir()
+            (other / "databases").write_text(json.dumps([{**PG_DB, "name": "other_db"}]))
+            queries = [P.Releases(), P.Instances(), P.Incoming()]
+            fakebin = Path(d, "bin")                    # sudo runs the command as the test user
             fakebin.mkdir()
-            Path(fakebin, "sudo").write_text("#!/bin/sh\nexit 1\n")
+            Path(fakebin, "sudo").write_text('#!/bin/sh\nexec "$@"\n')
             Path(fakebin, "sudo").chmod(0o755)
             env = {"PATH": f"{fakebin}:/usr/bin:/bin"}
-            out = subprocess.run(["bash", "-s"], input=render.probe(queries, c), text=True,
+            out = subprocess.run(["bash", "-s"], input=P.render_probe(queries, c), text=True,
                                  capture_output=True, cwd=d, env=env).stdout
             st = P.parse(out, queries, c)
+            self.assertEqual(st.errors, {})
             self.assertEqual(st.releases["v2-py311"]["sha"], "x")
             self.assertIsNone(st.releases["broken"])
             self.assertEqual(st.release_units["v2-py311"], [UNITS[0]])
@@ -268,7 +318,49 @@ class ProbeTest(unittest.TestCase):
             self.assertEqual((i.current, i.previous, i.units), ("v2-py311", {"20261101T000000Z": "v1-py311"}, [MAIN]))
             self.assertEqual(i.databases, [PG_DB])
             self.assertEqual(st.any_databases[X], [PG_DB])
+            self.assertEqual(st.any_databases["other.example.org"][0]["name"], "other_db")
+            self.assertNotIn("other.example.org", st.instances)        # not this app's instance
             self.assertEqual(st.incoming, [c.incoming_dir("v3-py311")])
+            s = i.snapshots["20261101T000000Z-manual"]
+            self.assertEqual((s.record["release"], s.size > 0), ("v1-py311", True))
+
+    def test_a_fresh_server_has_nothing_and_no_errors(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = config(lib_root=f"{d}/lib", var_root=f"{d}/var", nginx_root=f"{d}/nginx")
+            queries = [P.Releases(), P.Instances(extra=X), P.Incoming()]
+            fakebin = Path(d, "bin")
+            fakebin.mkdir()
+            Path(fakebin, "sudo").write_text('#!/bin/sh\nexec "$@"\n')
+            Path(fakebin, "sudo").chmod(0o755)
+            out = subprocess.run(["bash", "-s"], input=P.render_probe(queries, c), text=True,
+                                 capture_output=True, env={"PATH": f"{fakebin}:/usr/bin:/bin"}).stdout
+            st = P.parse(out, queries, c)
+            self.assertEqual((st.errors, st.releases, st.incoming), ({}, {}, []))
+            self.assertEqual(list(st.instances), [X])
+
+    def test_failures_are_errors_not_absence(self):
+        text = probe_output().replace(frame("sizes.df", "      Avail\n99999999999\n99999999999\n"),
+                                      frame("sizes.df", "", 1, "df: /var/local/django: Input/output error"))
+        st = P.parse(text, QUERIES, C)
+        self.assertEqual(st.errors, {"sizes.df": "df: /var/local/django: Input/output error"})
+        self.assertEqual(st.df, {})                      # unknown, not 0
+        from sepideploy.report import facts
+        found = {f.label: f for f in facts(C, st, ("disk",), X)}
+        self.assertTrue(found["disk"].problem and found["unread"].problem)
+
+    def test_an_unfinished_probe_is_an_error(self):
+        text = probe_output()
+        cut = text[:text.index("@end sizes.du")]
+        st = P.parse(cut, QUERIES, C)
+        self.assertEqual(st.errors["sizes.du"], "the command did not finish")
+        self.assertEqual(st.errors["probe"], "the probe did not finish")
+        self.assertIn("sizes.df", st.errors)             # never ran: no result
+
+    def test_result_classification(self):
+        r = P.Result("t", "find x", b"", f"find: 'x': {NO_SUCH}\n", 1)
+        self.assertTrue(r.nothing)
+        r = P.Result("t", "find x y", b"y/a\n", f"find: 'x': {NO_SUCH}\nfind: 'y/b': Permission denied\n", 1)
+        self.assertEqual((r.nothing, r.trouble), (False, ["find: 'y/b': Permission denied"]))
 
 
 class ActivateTest(unittest.TestCase):
@@ -635,6 +727,23 @@ class CommandLineTest(unittest.TestCase):
             self.assertFalse(hasattr(p.parse_args(argv), "instance"))
         self.assertIsNone(p.parse_args(["status"]).instance)
 
+    def test_status_without_instance_asks_about_none(self):
+        from sepideploy import cli
+        seen = []
+
+        class Fake:
+            host = "fake"
+
+            def probe(self, text):
+                seen.append(text)
+                return probe_output(releases=("v1-py311",))
+
+        args = cli.parser().parse_args(["status"])
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            cli.cmd_status(cli.Context(C, Fake(), False, False), C.app_name, args)
+        self.assertNotIn(f"printf '%s\\n' {C.app_name};", seen[0])   # no extra instance "myapp"
+        self.assertNotIn(f"instance {C.app_name}:", out.getvalue())
+
     def test_every_command_and_option_has_help(self):
         from sepideploy import cli
         p = cli.parser()
@@ -874,9 +983,9 @@ class LoginsQueryTest(unittest.TestCase):
     """Runs the Logins query in bash, with sudo and psql replaced by stubs."""
 
     PSQL = r"""#!/bin/bash
-for a; do case "$prev" in -U) u=$a;; -d) n=$a;; -c) sql=$a;; esac; prev=$a; done
+for a; do case "$prev" in -U) u=$a;; esac; prev=$a; done
 [ "$u" = good ] || { echo "FATAL:  password authentication failed for user $u" >&2; exit 2; }
-case "$sql" in *size*) echo 4096;; *extname*) echo postgis;; esac
+for a; do case "$prev" in -c) case "$a" in *size*) echo 4096;; *extname*) echo postgis;; esac;; esac; prev=$a; done
 """
 
     def run_query(self, pgpass: str | None) -> P.State:
@@ -892,7 +1001,7 @@ case "$sql" in *size*) echo 4096;; *extname*) echo postgis;; esac
                 Path(c.etc_dir(X)).mkdir(parents=True)
                 Path(c.pgpass(X)).write_text(pgpass)
                 Path(c.pgpass(X)).chmod(0o600)
-            text = "\n".join(P.Logins(X).render(c))
+            text = P.render_probe([P.Logins(X)], c)
             out = subprocess.run(["bash", "-c", text], capture_output=True, text=True,
                                  env={"PATH": f"{bin_dir}:/usr/bin:/bin"}).stdout
             return P.parse(out, [P.Logins(X)], c)

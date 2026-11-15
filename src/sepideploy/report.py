@@ -136,8 +136,11 @@ def facts(c: Config, st: P.State, areas: tuple[str, ...], x: str,
     if "snapshots" in areas:
         snaps = sorted(inst.snapshots)
         out.append(Fact("snapshots", f"{len(snaps)}" + (f", newest {when(snaps[-1])}" if snaps else "")))
-    if "disk" in areas and c.var_root in st.df:
-        out.append(Fact("disk", f"{A.human(st.df[c.var_root])} free on {c.var_root}"))
+    if "disk" in areas:
+        if c.var_root in st.df:
+            out.append(Fact("disk", f"{A.human(st.df[c.var_root])} free on {c.var_root}"))
+        else:
+            out.append(Fact("disk", "unknown (see below)", True))
     if "nginx" in areas:
         if not inst.server_block:
             out.append(Fact("nginx", "no server block yet (created on activation)"))
@@ -145,14 +148,20 @@ def facts(c: Config, st: P.State, areas: tuple[str, ...], x: str,
             out.append(Fact("nginx", "server block present, includes sepideploy's config"))
         else:
             out.append(Fact("nginx", "server block present, but it does NOT include sepideploy's config", True))
-    if "django" in areas and "check" in st.manage:
-        rc, _ = st.manage["check"]
-        pending = pending_migrations(st)
-        out.append(Fact("django", f"check {'ok' if rc == 0 else 'FAILED'}; "
-                                  f"{len(pending)} migration{'' if len(pending) == 1 else 's'} pending",
-                        rc != 0))
+    if "django" in areas:
+        if "check" in st.manage:
+            rc, _ = st.manage["check"]
+            pending = pending_migrations(st)
+            out.append(Fact("django", f"check {'ok' if rc == 0 else 'FAILED'}; "
+                                      f"{len(pending)} migration{'' if len(pending) == 1 else 's'} pending",
+                            rc != 0))
+        else:
+            where = release or "the current release"
+            out.append(Fact("django", f"no manage in {where} (not a Django app)"))
     if "incoming" in areas:
         out.append(Fact("incoming", f"{len(st.incoming)} upload leftovers"))
+    for tag, error in st.errors.items():       # what the probe could not read (4.8)
+        out.append(Fact("unread", f"{tag}: {error}", True))
     return out
 
 

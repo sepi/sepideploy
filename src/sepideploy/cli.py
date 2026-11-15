@@ -96,8 +96,14 @@ def confirm(ctx: Context, x: str, plan: A.Plan, ask: Callable[[str], str] = inpu
 
 
 def probe(ctx: Context, queries: list[P.Query]) -> P.State:
-    text = render.probe(queries, ctx.config)
+    text = P.render_probe(queries, ctx.config)
     return P.parse(ctx.transport.probe(text), queries, ctx.config)
+
+
+def warn_unread(st: P.State) -> None:
+    """For the listing commands, which show what they found rather than plan (4.8)."""
+    for tag, error in st.errors.items():
+        print(f"sepideploy: could not read {tag}: {error}", file=sys.stderr)
 
 
 def stage_title(ctx: Context, stage: Stage) -> str:
@@ -124,7 +130,7 @@ def stage_document(ctx: Context, stage: Stage, r: Report) -> A.Plan:
     if stage.queries:                         # before it runs: shown even if the target is unreachable
         r.probe(stage.queries)
     if ctx.show_script and stage.queries:
-        r.script("probe script", "— runs now", render.probe(stage.queries, ctx.config))
+        r.script("probe script", "— runs now", P.render_probe(stage.queries, ctx.config))
     started = time.monotonic()
     state = probe(ctx, stage.queries) if stage.queries else P.State()
     n = len(stage.queries)
@@ -132,6 +138,9 @@ def stage_document(ctx: Context, stage: Stage, r: Report) -> A.Plan:
               f"{time.monotonic() - started:.1f} s" if n else "nothing probed (this stage needs no probe)")
     found = facts(ctx.config, state, stage.facts, stage.instance, stage.release)
     r.found(found, probed)
+    if state.errors:                # no plan from partial knowledge (4.8)
+        raise O.Refused(f"the probe could not read {len(state.errors)} thing"
+                        f"{'' if len(state.errors) == 1 else 's'} (unread, above)")
     built = stage.build(state, r) if stage.build else None
     ts = O.timestamp()          # one timestamp per stage: script name, snapshot ids, links (4.2)
     plan = stage.plan(state, built, ts)
@@ -332,7 +341,9 @@ def cmd_restart(ctx, x, args):
 
 def cmd_status(ctx, x, args):
     c = ctx.config
+    x = args.instance                   # optional: without it, no instance in particular
     st = probe(ctx, [P.Releases(), P.Instances(extra=x), P.Units(extra=x)])
+    warn_unread(st)
     print(f"releases of {c.app_name}:")
     for r, rec in sorted(st.releases.items()):
         state = rec.get("installed", "?") if rec else "INCOMPLETE"
@@ -347,6 +358,7 @@ def cmd_status(ctx, x, args):
 
 def cmd_list_snapshots(ctx, x, args):
     st = probe(ctx, [P.Instances(extra=x)])
+    warn_unread(st)
     for sid, s in sorted(st.instance(x).snapshots.items()):
         rel = (s.record or {}).get("release") or "-"
         print(f"  {sid:50} {rel:30} {A.human(s.size)}")

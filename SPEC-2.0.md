@@ -616,9 +616,9 @@ for stage in command.stages(config, args):
     transport.run(render(plan.actions))
 ```
 
-1. **Probe:** a read-only script runs on the server and prints the state the
-   stage needs as tab-separated lines (`<key>\t<value>…`). The probe is not
-   stored.
+1. **Probe:** a read-only script runs on the server and prints, for each of
+   its commands, the raw result; sepideploy interprets it locally (4.8). The
+   probe is not stored.
 2. **Build** (only `install`): sepideploy builds the release locally (see
    3.2). The build comes before planning because the plan needs the app's
    version. It runs only if the release is not installed yet.
@@ -666,7 +666,7 @@ The transport is the only part that knows how the target is reached. With
   `sudo -u <user> env … <cmd>`, and no prefix only for commands that need no
   privileges.
 - Probes follow the same conventions, may also use loops and shell variables,
-  and contain only read-only commands.
+  and contain only read-only commands (4.8).
 
 ### 4.4 The plan
 
@@ -861,6 +861,47 @@ the plain text says the same.
 **Record.** The stored script's header comments are the same document,
 from the title to ATTENTION, rendered without color.
 
+### 4.8 Probes
+
+A probe is a list of plain, read-only commands. The server only runs them;
+sepideploy interprets their results locally, where the interpretation can be
+tested. Nothing a command prints is lost, and nothing missing goes unnoticed.
+
+- **Frames:** every command runs through a small function `q <tag>
+  <command…>` defined at the top of the probe. It captures the command's
+  stdout and stderr and prints them base64-encoded, with its exit code,
+  between `@cmd <tag>` and `@end <tag>`:
+
+  ```
+  @cmd sizes.df	df --output=avail -B1 /usr/local/lib/django /var/local/django
+  @stdout ICAgICAgQXZhaWwKNzk0NTYzMjEzNDQK…
+  @stderr
+  @rc 0
+  @end sizes.df
+  ```
+
+  The probe ends with `@done`. A probe without it, or a command without its
+  `@end`, did not finish, and its stage is refused.
+- **Commands:** each query renders a few commands, preferably ones that read
+  whole sets at once: `find … -printf` with formats sepideploy chooses, `tar
+  -c` of the small files it needs (`RELEASE`, `units`, `databases`,
+  `SNAPSHOT` records), `df --output`, `du`. Loops remain where the commands
+  depend on what is there: one `systemctl is-enabled` and `is-active` per
+  unit name, one login per `pgpass` line. Globs inside directories only root
+  may read are expanded by root (`sudo find …`, `sudo bash -c '…'`).
+- **Interpretation:** each query parses its own results into the state. A
+  result is either **found** (exit code 0), **nothing there** (a non-zero
+  exit code whose every error line is "No such file or directory"; the probe
+  sets `LC_ALL=C` so these messages are reliable), or **failed**. A failed
+  result becomes an entry in the state's errors, with the command's stderr.
+- **No plan from partial knowledge:** PROBE RESULTS marks every failed result
+  with `!` and its error, and a stage whose probe has errors is refused
+  before planning. Every area a stage shows has a line: a value, "none", or
+  the error; a failed read is never taken as zero or as absent.
+- **Read-only:** the commands are on an allowlist checked by the tests (4.3).
+  The probe writes only its own temporary directory (`mktemp -d`), removed
+  when it exits.
+
 ## 5 Reference
 
 ### 5.1 Commands
@@ -995,7 +1036,7 @@ a development dependency of the app (7.1).
 
 - The developer's machine needs Python 3.11 or later, git and rsync, and ssh
   unless `install_host` is `local`.
-- The server needs bash, coreutils, rsync, sudo, systemd, nginx (if the app
+- The server needs bash, GNU coreutils, findutils, grep and tar, rsync, sudo, systemd, nginx (if the app
   has a site), PostgreSQL 13 or later with its client tools, and `python3`
   with `venv`. It needs no network access for installs.
 - The user sepideploy runs as on the target must have passwordless `sudo`
@@ -1055,6 +1096,8 @@ function (see 4.4), and all paths derive from the six roots.
 - Each operation is tested by feeding it a configuration and probe output and
   asserting on the resulting actions, e.g. that a timer new to the instance
   is not in `UpdateUnits.enable`.
+- Each query's interpretation is tested on command results: found, nothing
+  there, and failed (4.8).
 - Each action type's render function is tested against the expected bash
   lines.
 - The invariants of 4.5 are asserted on the actions of every scenario.

@@ -32,7 +32,7 @@ def timestamp(now: _dt.datetime | None = None) -> str:
 def standard_probe(c: Config, x: str | None = None) -> list[P.Query]:
     """Everything cheap about the app, its instances and the host, for every stage (4.2)."""
     queries: list[P.Query] = [P.Python(), P.Releases(), P.Instances(extra=x), P.Units(extra=x),
-                              P.AnyDatabases(), P.Incoming()]
+                              P.Incoming()]
     return queries + ([P.Logins(x), P.Sizes(x)] if x else [])
 
 

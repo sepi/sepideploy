@@ -33,46 +33,6 @@ def sh(cmd: Sequence, user: str | None = ROOT, env: dict[str, str] | None = None
     return " ".join(word(w) for w in prefix + words)
 
 
-# ---------------------------------------------------------------- probe constructs
-
-def emit(key: str, *fields) -> str:
-    """Print one tab-separated probe line `<key>\\t<field>…`."""
-    fmt = "\\t".join(["%s"] * (len(fields) + 1)) + "\\n"
-    return f"printf '{fmt}' {word(key)} " + " ".join(word(f) for f in fields)
-
-
-def output(command: str) -> Raw:
-    """A probe field holding a command's output (one line)."""
-    return Raw(f'"$({{ {command}; }} 2>/dev/null)"')
-
-
-def b64(command: str) -> Raw:
-    """A probe field holding a command's output, base64-encoded."""
-    return Raw(f'"$({{ {command}; }} 2>/dev/null | base64 -w0)"')
-
-
-def var(name: str, suffix: str = "") -> Raw:
-    return Raw(f'"${name}"' + (shlex.quote(suffix) if suffix else ""))
-
-
-def for_each(name: str, pattern: str, body: Iterable[str]) -> list[str]:
-    """Loop over the entries matching `<dir>/*`; only queries use loops (4.3)."""
-    directory, glob = pattern.rsplit("/", 1)
-    lines = [f"for {name} in {shlex.quote(directory)}/{glob}; do",
-             f'    [ -e "${name}" ] || continue']
-    lines += [f"    {line}" for line in body]
-    lines.append("done")
-    return lines
-
-
-def probe(queries: Sequence, config) -> str:
-    lines = ["#!/bin/bash", "# sepideploy probe: read-only"]
-    for q in queries:
-        lines.append(comment(q.summary()))
-        lines += q.render(config)
-    return "\n".join(lines) + "\n"
-
-
 def sh_c(script: str, user: str | None = ROOT) -> str:
     """A pipeline or a command needing a working directory, run by `sh -c`."""
     return sh(["sh", "-c", script], user=user)
