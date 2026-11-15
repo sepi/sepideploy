@@ -273,6 +273,10 @@ def switch_actions(c: Config, st: P.State, x: str, to: str, ts: str,
     if to in st.release_nginx:
         content = st.release_nginx[to].replace("@instance@", x)
         acts.append(A.NginxConfig(x, to, content, inst.snippet, not inst.server_block))
+        if not inst.server_block:
+            names = c.server_name(x).split()
+            notes.append(A.Note("hint", "the new server block serves plain HTTP on port 80; add TLS with",
+                                "sudo certbot --nginx " + " ".join(f"-d {n}" for n in names)))
         if inst.server_block and not inst.include:
             notes.append(A.Note("warning", f"{c.site_available(x)} does not include {c.snippet(x)}; "
                                            "the new config takes effect only once it does"))

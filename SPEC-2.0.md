@@ -259,7 +259,9 @@ A relative link in `sites-enabled/` enables it. After that, sepideploy never
 writes it again: it belongs to the instance. The admin runs certbot
 (`certbot --nginx`), which adds TLS and a redirect to it, and may add anything
 else, e.g. access restrictions for a staging instance. The probe checks that
-the `include` is still there and warns if it is not.
+the `include` is still there and warns if it is not. The activation that
+creates the block hints at the certbot command, and PROBE RESULTS marks a
+server block without `ssl_certificate` as running without TLS.
 
 The snippet is the repository's `nginx.conf`, carried by each release:
 
@@ -809,7 +811,8 @@ the report module prints during a stage.
    what runs where, e.g.
    `[DRY RUN] activate: staging.example.org → v2-py311 on server.example.org`.
    In `update`, each stage is a chapter: `update: … (1/3 install)`,
-   `(2/3 activate)`, `(3/3 cleanup)`.
+   `(2/3 activate)`, `(3/3 cleanup)`. The version line opens the output only
+   once; each later chapter starts with the double rule and its own line.
 2. **PROBE:** what the probe reads, one line per query in plain words
    (handwritten per query type, like the actions' summaries), printed
    before it runs. Queries that run the app's code (`manage check`,
@@ -859,7 +862,7 @@ the report module prints during a stage.
 | `[runs app code]` (cyan)     | the action runs the app's own code                          |
 | `▲ warning:` (yellow)        | something may be wrong                                      |
 | `→ hint:` (cyan)             | something you may want to do                                |
-| `│ ` (dim)                   | output of the script on the target                          |
+| `│ ` (dim), dimmed text       | output of other tools: the build, uploads, the commands of the script on the target; sepideploy's own lines among it (`$ …`, `• …`, `✔`, `↺ undo`) stay normal |
 | `✔` / `✘` (green / red)      | the result                                                  |
 | `[DRY RUN]` (yellow), `[LIVE]` (red) | the run's mode, first on the line below the title   |
 

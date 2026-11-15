@@ -35,6 +35,7 @@ class Context:
     yes: bool
     show_script: bool = False       # also print the probe and the script
     style: Style = PLAIN            # the screen's style (4.7)
+    banner: bool = True             # the version line is still to be shown (once per command)
 
 
 @dataclass
@@ -95,6 +96,13 @@ def confirm(ctx: Context, x: str, plan: A.Plan, ask: Callable[[str], str] = inpu
         raise Aborted("not confirmed")
 
 
+def report_for(ctx: Context) -> Report:
+    """A stage's report; only the command's first one shows the version line (4.7)."""
+    r = Report(ctx.style, banner=ctx.banner)
+    ctx.banner = False
+    return r
+
+
 def probe(ctx: Context, queries: list[P.Query]) -> P.State:
     text = P.render_probe(queries, ctx.config)
     return P.parse(ctx.transport.probe(text), queries, ctx.config)
@@ -114,7 +122,7 @@ def stage_title(ctx: Context, stage: Stage) -> str:
 
 def run_stage(ctx: Context, stage: Stage) -> A.Plan:
     """probe → [build] → plan → report → confirm → upload → run (4.2, 4.7)."""
-    r = Report(ctx.style)
+    r = report_for(ctx)
     r.title(stage_title(ctx, stage), ctx.dry_run)
     try:
         return stage_document(ctx, stage, r)
@@ -182,7 +190,7 @@ def execute(ctx: Context, name: str, text: str, uploads: list[LocalCommand], r: 
     started = time.monotonic()
     r.section("run")
     for u in uploads:
-        u.run(echo=lambda cmd: r.line(f"↑ $ {cmd}", "dim"))
+        u.run(r, echo=lambda cmd: r.line(f"↑ $ {cmd}"))
     rc = ctx.transport.run(text, f"{c.log_dir}/{name}.sh", output=r.output)
     took = f"{time.monotonic() - started:.0f} s"
     if rc != 0:
@@ -195,18 +203,18 @@ def execute(ctx: Context, name: str, text: str, uploads: list[LocalCommand], r: 
 
 # ---------------------------------------------------------------- build and install
 
-def build_at(c: Config, rid: ReleaseId, server: tuple, ref: str | None) -> Build:
+def build_at(c: Config, rid: ReleaseId, server: tuple, ref: str | None, console=None) -> Build:
     """Build the working tree, or the commit `ref` in a temporary worktree (3.2)."""
     workdir = Path(c.project_dir)
     if not ref:
-        return build(c, rid, server, workdir)
+        return build(c, rid, server, workdir, console)
     with tempfile.TemporaryDirectory(prefix="sepideploy-") as tmp:
         tree = Path(tmp) / "tree"
-        LocalCommand(("git", "worktree", "add", "--detach", str(tree), rid.sha), str(workdir)).run()
+        LocalCommand(("git", "worktree", "add", "--detach", str(tree), rid.sha), str(workdir)).run(console)
         try:
-            return build(c, rid, server, tree)
+            return build(c, rid, server, tree, console)
         finally:
-            LocalCommand(("git", "worktree", "remove", "--force", str(tree)), str(workdir)).run()
+            LocalCommand(("git", "worktree", "remove", "--force", str(tree)), str(workdir)).run(console)
 
 
 def cmd_build(ctx, x, args):
@@ -215,7 +223,7 @@ def cmd_build(ctx, x, args):
     offline = args.python is not None
     where = f"for Python {args.python}/{args.machine}, glibc {args.glibc}" if offline else \
         f"for {ctx.transport.host}"
-    r = Report(ctx.style)
+    r = report_for(ctx)
     r.title(f"build: {c.app_name} {where}", ctx.dry_run, mode="LOCAL")
     try:
         if offline:
@@ -234,7 +242,7 @@ def cmd_build(ctx, x, args):
             server = st.python
         rid = release_id(Path(c.project_dir), server[0] + server[1], args.ref or "HEAD")
         r.section("build", rid.id)
-        built = build_at(c, rid, server, args.ref)
+        built = build_at(c, rid, server, args.ref, r)
     except (O.Refused, TransportError, LocalError, BuildError) as e:
         r.result(False, "FAILED", str(e))
         raise Aborted(str(e)) from None
@@ -260,7 +268,7 @@ def install_stage(ctx: Context, x: str, args, *, prepare: bool = False, number=N
         if isinstance(rec, dict) and rec.get("sha") == rid.sha and not rid.dirty:
             return None
         r.section("build", rid.id)
-        return build_at(c, rid, st.python, args.ref)
+        return build_at(c, rid, st.python, args.ref, r)
 
     def plan(st: P.State, built: Build | None, ts: str) -> A.Plan:
         rid = rids[-1]
@@ -325,7 +333,7 @@ def cmd_update(ctx, x, args):
     c = ctx.config
     rid = run_stage(ctx, install_stage(ctx, x, args, prepare=True, number=1, chapter="1/3 install")).release
     if ctx.dry_run:
-        r = Report(ctx.style)
+        r = report_for(ctx)
         r.title(f"update: {x} → {rid} (2/3 activate, 3/3 cleanup) on {ctx.transport.host}", True)
         r.line("planned only after stage 1 has run: their probes need the installed release")
         return

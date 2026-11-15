@@ -53,6 +53,7 @@ class Instance:
     server_block: bool = False
     snippet: bool = False
     include: bool = False
+    tls: bool = False               # its server block has an ssl_certificate (certbot's)
 
 
 @dataclass
@@ -331,7 +332,8 @@ class Instances(Query):
     extra: str | None = None
     fields = ("instances", "instance.current", "instance.previous", "instance.units",
               "instance.databases", "instance.snapshots", "instance.server_block",
-              "instance.snippet", "instance.include", "any_databases", "instance.snapshots.dumps")
+              "instance.snippet", "instance.include", "instance.tls", "any_databases",
+              "instance.snapshots.dumps")
 
     def summary(self):
         return "read the instances: release links, units, database inventory, nginx files, snapshots"
@@ -348,6 +350,8 @@ class Instances(Query):
               "-mindepth 1 -maxdepth 1 -printf '%h\\t%f\\n'"),
             q("instances.include", "grep", "-r", "-o", "-E",
               lit(f"include {nr}/sepideploy/[^;[:space:]]+\\.conf"), lit(f"{nr}/sites-available")),
+            q("instances.tls", "grep", "-r", "-l", "-E", lit("^[[:space:]]*ssl_certificate[[:space:]]"),
+              lit(f"{nr}/sites-available")),
             q("snapshots.sizes", "sudo", "find", vr, "-mindepth 3 -maxdepth 3 -type d",
               "-path", lit(f"{c.var_root}/*/snapshots/*"), "-exec du -sbl {} +"),
             q("snapshots.records", tar_of(f"find {vr} -mindepth 4 -maxdepth 4 -type f "
@@ -404,6 +408,13 @@ class Instances(Query):
             x = PurePosixPath(site).name
             if x in names and directive == f"include {c.snippet(x)}":
                 st.instance(x).include = True
+        tls = need(res, st, "instances.tls")
+        if tls is not None and tls.rc not in (0, 1) and not tls.nothing:
+            st.errors["instances.tls"] = tls.error              # grep: 1 means no match
+        for line in tls.lines if tls else []:
+            x = PurePosixPath(line).name
+            if x in names:
+                st.instance(x).tls = True
         sizes = found(res, st, "snapshots.sizes")
         size_of = {}
         for line in sizes.lines if sizes else []:

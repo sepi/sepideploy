@@ -148,8 +148,11 @@ def facts(c: Config, st: P.State, areas: tuple[str, ...], x: str,
     if "nginx" in areas:
         if not inst.server_block:
             out.append(Fact("nginx", "no server block yet (created on activation)"))
+        elif inst.include and inst.tls:
+            out.append(Fact("nginx", "server block present with TLS, includes sepideploy's config"))
         elif inst.include:
-            out.append(Fact("nginx", "server block present, includes sepideploy's config"))
+            out.append(Fact("nginx", "server block present, includes sepideploy's config, "
+                                     "no TLS (port 80 only)", True))
         else:
             out.append(Fact("nginx", "server block present, but it does NOT include sepideploy's config", True))
     if "django" in areas:
@@ -190,15 +193,17 @@ def heading(s: Style, name: str, extra: str = "", tone: str | None = None) -> li
 ICON = "◆"
 
 
-def title(s: Style, text: str, dry_run: bool, mode: str | None = None) -> list[str]:
-    """`◆ sepideploy vX.Y.Z`, a double rule, then the mode and what runs where.
+def title(s: Style, text: str, dry_run: bool, mode: str | None = None, banner: bool = True) -> list[str]:
+    """`◆ sepideploy vX.Y.Z`, a double rule, then the mode and what runs where. Without
+    the banner (a command's later stages, 4.7) only the rule and that line.
 
     `mode` LOCAL is for commands that touch only this machine (build)."""
     if mode == "LOCAL":
         mode = s("[LOCAL]", "bold", "cyan")
     else:
         mode = s("[DRY RUN]", "bold", "yellow") if dry_run else s("[LIVE]", "bold", "red")
-    return [s(f"{ICON} sepideploy v{__version__}", "bold"), s.rule("═"), f"{mode} {s(text, 'bold')}"]
+    head = [s(f"{ICON} sepideploy v{__version__}", "bold")] if banner else []
+    return head + [s.rule("═"), f"{mode} {s(text, 'bold')}"]
 
 
 def format_found(s: Style, found: list[Fact], probed: str) -> list[str]:
@@ -294,12 +299,15 @@ def record(command_line: str, script_name: str, title_text: str, found: list[Fac
 
 # ---------------------------------------------------------------- the printer
 
+OWN_MARKS = ("• ", "✔ ", "↺ ")      # what the script itself echoes (render.script, the trap)
+
 class Report:
     """Prints a stage's document in order (4.7)."""
 
-    def __init__(self, style: Style = PLAIN, out: TextIO | None = None):
+    def __init__(self, style: Style = PLAIN, out: TextIO | None = None, banner: bool = True):
         self.s = style
         self.out = out
+        self.banner = banner            # the version line, once per command
         self.started = False
 
     def print(self, lines: list[str]) -> None:
@@ -309,7 +317,8 @@ class Report:
         out.flush()
 
     def title(self, text: str, dry_run: bool, mode: str | None = None) -> None:
-        self.print(([""] if self.started else []) + title(self.s, text, dry_run, mode))
+        gap = [""] if self.started or not self.banner else []
+        self.print(gap + title(self.s, text, dry_run, mode, self.banner))
         self.started = True
 
     def probe(self, queries: list) -> None:
@@ -325,8 +334,12 @@ class Report:
         self.print([" " * indent + self.s(text, *styles)])
 
     def command(self, text: str) -> None:
-        """A local command (build, upload), before its output."""
-        self.print([self.s(f"  $ {text}", "dim")])
+        """A local command (build, upload), before its output: sepideploy's line, not muted."""
+        self.print([f"  $ {text}"])
+
+    def foreign(self, line: str) -> None:
+        """Output of another tool (build, upload, the script's commands): muted behind the gutter."""
+        self.print([f"  {self.s('│', 'dim')} {self.s(line, 'dim')}"])
 
     def plan(self, plan: A.Plan) -> None:
         self.print(format_plan(self.s, plan) + format_attention(self.s, plan.notes))
@@ -335,8 +348,12 @@ class Report:
         self.print(format_script(self.s, label, about, text))
 
     def output(self, line: str) -> None:
-        """A line of the script's output on the target, behind the gutter."""
-        self.print([f"  {self.s('│', 'dim')} {line}"])
+        """A line of the script's output on the target: its own lines (• an action, ✔ done,
+        ↺ undo) as they are, the commands' output muted."""
+        if line.startswith(OWN_MARKS):
+            self.print([f"  {self.s('│', 'dim')} {line}"])
+        else:
+            self.foreign(line)
 
     def prompt(self, x: str) -> str:
         return f"  {self.s(x, 'bold')}: "

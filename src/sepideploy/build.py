@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config
-from .local import LocalCommand, LocalError
+from .local import PLAIN_CONSOLE, LocalCommand, LocalError
 
 
 class BuildError(Exception):
@@ -120,9 +120,9 @@ def split_requirements(text: str) -> tuple[list[str], list[str]]:
     return index, direct
 
 
-def _run(cmd: list[str], cwd: Path) -> None:
+def _run(cmd: list[str], cwd: Path, console=None) -> None:
     try:
-        LocalCommand(tuple(cmd), str(cwd)).run()
+        LocalCommand(tuple(cmd), str(cwd)).run(console)
     except LocalError as e:
         raise BuildError(str(e)) from None
 
@@ -150,7 +150,8 @@ def target_options(major: str, minor: str, machine: str, glibc: str) -> list[str
     return opts
 
 
-def check_complete(py: str, out: Path, app_wheel: str, target: list[str], workdir: Path) -> None:
+def check_complete(py: str, out: Path, app_wheel: str, target: list[str], workdir: Path,
+                   console=None) -> None:
     """The dependency wheels must satisfy each other's requirements for the server (3.2).
 
     pip resolves them for the server's Python and platform against only these
@@ -164,8 +165,8 @@ def check_complete(py: str, out: Path, app_wheel: str, target: list[str], workdi
     cmd = [py, "-m", "pip", "install", "--dry-run", "--ignore-installed", "--no-index",
            "--find-links", str(out), "--disable-pip-version-check", "-q", *target, *deps]
     try:
-        LocalCommand(tuple(cmd), str(workdir)).run(echo=lambda text: print(
-            "  $ pip install --dry-run … (do the wheels satisfy each other's requirements?)", flush=True))
+        LocalCommand(tuple(cmd), str(workdir)).run(console, echo=lambda text: (console or PLAIN_CONSOLE).command(
+            "pip install --dry-run … (do the wheels satisfy each other's requirements?)"))
     except LocalError as e:
         m = re.search(r"No matching distribution found for (\S+)", e.output)
         if not m:
@@ -189,7 +190,9 @@ def not_pure_message(wheel: str, req: str, python: str, machine: str) -> str:
             f"the server's Python (e.g. `uv venv --python {python}`).")
 
 
-def build(c: Config, rid: ReleaseId, server: tuple[str, str, str, str], workdir: Path) -> Build:
+def build(c: Config, rid: ReleaseId, server: tuple[str, str, str, str], workdir: Path,
+          console=None) -> Build:
+    """The build (3.2); `console` shows its commands and, muted, their output (4.7)."""
     major, minor, machine, glibc = server
     out = Path(c.project_dir) / "dist" / "releases" / rid.id
     if out.exists():
@@ -197,9 +200,9 @@ def build(c: Config, rid: ReleaseId, server: tuple[str, str, str, str], workdir:
     out.mkdir(parents=True)
     py = sys.executable
     if (workdir / c.app_name / "manage.py").exists():
-        _run([py, f"{c.app_name}/manage.py", "collectstatic", "--no-input"], workdir)
+        _run([py, f"{c.app_name}/manage.py", "collectstatic", "--no-input"], workdir, console)
     shutil.rmtree(workdir / "build", ignore_errors=True)
-    _run([py, "-m", "pip", "wheel", "--no-deps", ".", "-w", str(out)], workdir)
+    _run([py, "-m", "pip", "wheel", "--no-deps", ".", "-w", str(out)], workdir, console)
     app_wheels = sorted(p.name for p in out.glob("*.whl"))
     if len(app_wheels) != 1:
         raise BuildError(f"expected one app wheel, found {app_wheels}")
@@ -214,25 +217,27 @@ def build(c: Config, rid: ReleaseId, server: tuple[str, str, str, str], workdir:
         # Wheels for the server; a package without one is built locally instead (3.2).
         reqs.write_text("\n".join(pending) + "\n")
         try:
-            LocalCommand(tuple([*cmd, *c.extra_pip_args, "-r", str(reqs), "-d", str(out)]), str(workdir)).run()
+            LocalCommand(tuple([*cmd, *c.extra_pip_args, "-r", str(reqs), "-d", str(out)]),
+                         str(workdir)).run(console)
             break
         except LocalError as e:
             req = without_wheel(e.output, pending)
             if req is None:
                 raise BuildError(str(e)) from None
-            print(f"  {req} has no wheel for cp{major}{minor}/{machine}: building it locally", flush=True)
+            (console or PLAIN_CONSOLE).line(f"{req} has no wheel for cp{major}{minor}/{machine}: "
+                                            "building it locally")
             pending.remove(req)
             local.append(req)
     reqs.unlink(missing_ok=True)
     for req in local + direct:
         before = {p.name for p in out.glob("*.whl")}
-        _run([py, "-m", "pip", "wheel", "--no-deps", *c.extra_pip_args, req, "-w", str(out)], workdir)
+        _run([py, "-m", "pip", "wheel", "--no-deps", *c.extra_pip_args, req, "-w", str(out)], workdir, console)
         new = sorted({p.name for p in out.glob("*.whl")} - before)
         for w in new:
             if not w.endswith("-none-any.whl"):
                 raise BuildError(not_pure_message(w, req, f"{major}.{minor}", machine))
 
-    check_complete(py, out, app_wheels[0], target, workdir)
+    check_complete(py, out, app_wheels[0], target, workdir, console)
 
     units_dir = out / "units"
     units_dir.mkdir()

@@ -73,7 +73,7 @@ NO_SUCH = "No such file or directory"
 def probe_output(*, current=None, previous=None, units_file=None, unit_states=None,
                  databases=None, snapshots=None, releases=("v1-py311", "v2-py311"),
                  server_block=False, snippet=False, include=False, manage=True, login="0",
-                 pg_version="15.8", dumps=None,
+                 pg_version="15.8", dumps=None, tls=False,
                  migrate_plan="Planned operations:\nalerts.0012_x\n    Add field\n") -> str:
     """The probe's output for one instance X, as frames, from a description of the server."""
     rd, d = C.releases_dir, C.instance_dir(X)
@@ -101,6 +101,7 @@ def probe_output(*, current=None, previous=None, units_file=None, unit_states=No
     out.append(frame("instances.nginx", "".join(l + "\n" for l in nginx)))
     out.append(frame("instances.include", f"{C.site_available(X)}:include {C.snippet(X)}\n", 0)
                if include else frame("instances.include", "", 1))
+    out.append(frame("instances.tls", f"{C.site_available(X)}\n", 0) if tls else frame("instances.tls", "", 1))
     snaps = snapshots or {}
     out += [frame("snapshots.sizes", "".join(f"1500000\t{C.snapshots_dir(X)}/{sid}\n" for sid in snaps)),
             frame("snapshots.records", tar({f"{C.snapshots_dir(X)}/{sid}/SNAPSHOT": json.dumps(rec)
@@ -416,7 +417,7 @@ class ActivateTest(unittest.TestCase):
         st = state(unit_states={n: ("disabled", "inactive") for n in units})
         plan = O.activate(C, st, X, "v2-py311", ts=TS)
         self.assertEqual(of(plan, A.UpdateUnits)[0].enable, (MAIN,))
-        hint = next(n for n in plan.notes if n.kind == "hint")
+        hint = next(n for n in plan.notes if n.kind == "hint" and "timers" in n.text)
         self.assertIn("send_mail, sync", hint.text)
         self.assertIn(MAIL_TIMER, hint.detail)
         later = state(current="v1-py311", units_file=units,
@@ -469,6 +470,19 @@ class ActivateTest(unittest.TestCase):
         later = of(O.activate(C, state(**base, dumps={(sid, "default"): 400000}), X, "v2-py311", ts=TS),
                    A.TakeSnapshot)[0]
         self.assertEqual(later.estimated_size, 500000 + 500000)         # du + previous dump * 5/4
+
+    def test_tls_is_hinted_and_shown(self):
+        from sepideploy.report import facts
+        plan = O.activate(C, state(), X, "v2-py311", ts=TS)              # creates the server block
+        hint = [n for n in plan.notes if "certbot" in n.detail]
+        self.assertEqual(hint[0].detail, f"sudo certbot --nginx -d {X}")
+        for tls, text, problem in ((False, "no TLS (port 80 only)", True), (True, "with TLS", False)):
+            st = state(current="v1-py311", server_block=True, snippet=True, include=True, tls=tls)
+            (f,) = facts(C, st, ("nginx",), X)
+            self.assertEqual((text in f.text, f.problem), (True, problem))
+        later = O.activate(C, state(current="v1-py311", server_block=True, snippet=True, include=True),
+                           X, "v2-py311", ts=TS)
+        self.assertFalse(any("certbot" in n.detail for n in later.notes))   # only for a new block
 
     def test_masked_unit_is_not_touched(self):
         st = state(current="v1-py311", units_file=[MAIN, MAIL_TIMER],
@@ -762,7 +776,7 @@ class FactsTest(unittest.TestCase):
     def test_activate_facts(self):
         from sepideploy.report import facts
         st = state(current="v1-py311", previous={"20261101T101500Z": "v0-py311"},
-                   units_file=[MAIN, MAIL_TIMER], databases=[PG_DB], server_block=True, include=True,
+                   units_file=[MAIN, MAIL_TIMER], databases=[PG_DB], server_block=True, include=True, tls=True,
                    unit_states={MAIN: ("enabled", "active"), MAIL_TIMER: ("disabled", "inactive")})
         from sepideploy.cli import ACTIVATE_FACTS
         found = facts(C, st, ACTIVATE_FACTS, X, "v2-py311")
@@ -857,6 +871,30 @@ class CommandLineTest(unittest.TestCase):
         positions = [text.index(t) for t in order]
         self.assertEqual(positions, sorted(positions))
         self.assertNotIn("\033[", text)                  # no color unless asked for
+
+    def test_version_line_once_per_command(self):
+        from sepideploy import cli
+
+        class Fake:
+            host = "fake"
+
+            def probe(self, text):
+                return probe_output(current="v1-py311", units_file=[MAIN],
+                                    unit_states={MAIN: ("enabled", "active")})
+
+        ctx = cli.Context(C, Fake(), dry_run=True, yes=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for n in (1, 2):
+                cli.run_stage(ctx, cli.Stage("update", X, QUERIES,
+                                             lambda st, b, ts: O.activate(C, st, X, "v2-py311", ts=ts),
+                                             chapter=f"{n}/3 activate"))
+        text = out.getvalue()
+        self.assertEqual(text.count("◆ sepideploy v"), 1)
+        self.assertTrue(text.startswith("◆ sepideploy v"))
+        rule = "═" * 78
+        self.assertIn(f"\n\n{rule}\n[DRY RUN] update: {X} (2/3 activate) on fake\n", text)
+        self.assertEqual(text.count(rule), 2)               # one per chapter
 
     def test_stage_without_queries_does_not_probe(self):
         from sepideploy import cli
@@ -960,6 +998,26 @@ class FormatPlanTest(unittest.TestCase):
         lines = format_plan(PLAIN, A.Plan([A.Delete(("/usr/local/lib/django/myapp/releases/x",), "release x (unused)")]))
         self.assertTrue(lines[2].startswith("  ! delete release x"))
         self.assertIn("destroys data", lines[-1])
+
+    def test_foreign_output_is_muted(self):
+        from sepideploy.report import Report, Style
+        out = io.StringIO()
+        r = Report(Style(color=True), out=out)
+        for line in ("• take snapshot (1 database, ≈1.4 MB)", "pg_dump: warning: x", "↺ undo: stop instance"):
+            r.output(line)
+        own, foreign, undo = out.getvalue().splitlines()
+        self.assertIn(" • take snapshot", own)
+        self.assertIn("\033[2mpg_dump: warning: x\033[0m", foreign)
+        self.assertIn(" ↺ undo", undo)
+        from sepideploy.local import LocalCommand
+        seen = []
+
+        class Console:
+            command = staticmethod(lambda text: seen.append(("$", text)))
+            foreign = staticmethod(lambda line: seen.append(("|", line)))
+
+        LocalCommand(("printf", "a\\nb\\n")).run(Console())
+        self.assertEqual(seen, [("$", "printf 'a\\nb\\n'"), ("|", "a"), ("|", "b")])
 
     def test_color_only_when_asked(self):
         from sepideploy.report import Style, format_plan, use_color
@@ -1110,7 +1168,7 @@ class BuildCommandTest(unittest.TestCase):
         from sepideploy import build as B
         from sepideploy.local import LocalError
 
-        def failing(self, echo=None):
+        def failing(self, console=None, echo=None):
             raise LocalError("command failed (1)",
                              "ERROR: Could not find a version that satisfies the requirement setuptools "
                              "(from django-cms) (from versions: none)\n"
