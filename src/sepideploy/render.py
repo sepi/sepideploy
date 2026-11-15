@@ -131,7 +131,9 @@ def preflight(actions: Sequence, config) -> list[str]:
         return []
     lines = ["", comment("preflight")]
     for c in commands:
-        lines.append(fail_unless(f"command -v {shlex.quote(c)} >/dev/null",
+        # as root: the commands run with sudo, whose PATH (secure_path) includes the sbin
+        # directories, e.g. /usr/sbin/nginx, which the ssh user's PATH usually lacks
+        lines.append(fail_unless(f"{sh(['sh', '-c', f'command -v {shlex.quote(c)}'])} >/dev/null",
                                  f"preflight: {c} is missing"))
     for path, size in space.items():
         test = (f'[ "$(df --output=avail -B1 {shlex.quote(path)} | tail -n 1)" -ge {size} ]')

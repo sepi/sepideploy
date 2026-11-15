@@ -137,8 +137,12 @@ def facts(c: Config, st: P.State, areas: tuple[str, ...], x: str,
         snaps = sorted(inst.snapshots)
         out.append(Fact("snapshots", f"{len(snaps)}" + (f", newest {when(snaps[-1])}" if snaps else "")))
     if "disk" in areas:
-        if c.var_root in st.df:
-            out.append(Fact("disk", f"{A.human(st.df[c.var_root])} free on {c.var_root}"))
+        where = c.instance_dir(x)
+        if where in st.df:
+            text = f"{A.human(st.df[where])} free on {where}"
+            if c.lib_root in st.df:
+                text += f" · {A.human(st.df[c.lib_root])} on {c.lib_root}"
+            out.append(Fact("disk", text))
         else:
             out.append(Fact("disk", "unknown (see below)", True))
     if "nginx" in areas:

@@ -287,7 +287,8 @@ def cmd_install(ctx, x, args):
 def cmd_activate(ctx, x, args):
     c = ctx.config
     run_stage(ctx, Stage("activate", x, O.probe_instance(c, x, args.release),
-                         lambda st, b, ts: O.activate(c, st, x, args.release, ts=ts),
+                         lambda st, b, ts: O.activate(c, st, x, args.release, ts=ts,
+                                                      no_snapshot=args.no_snapshot),
                          release=args.release, facts=ACTIVATE_FACTS))
 
 
@@ -329,7 +330,8 @@ def cmd_update(ctx, x, args):
         r.line("planned only after stage 1 has run: their probes need the installed release")
         return
     run_stage(ctx, Stage("update", x, O.probe_instance(c, x, rid),
-                         lambda st, b, ts: O.activate(c, st, x, rid, ts=ts), number=2, release=rid,
+                         lambda st, b, ts: O.activate(c, st, x, rid, ts=ts, no_snapshot=args.no_snapshot),
+                         number=2, release=rid,
                          facts=ACTIVATE_FACTS, chapter="2/3 activate"))
     run_stage(ctx, Stage("cleanup", x, O.probe_cleanup(c), lambda st, b, ts: O.cleanup(c, st),
                          number=3, facts=CLEANUP_FACTS, chapter="3/3 cleanup"))
@@ -520,14 +522,22 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--python", metavar="3.X", help="build offline for this server Python (needs --glibc)")
     s.add_argument("--glibc", metavar="2.Y", help="with --python: the server's glibc version")
     s.add_argument("--machine", default="x86_64", help="with --python: the server's machine (default: x86_64)")
+    def no_snapshot(s):
+        s.add_argument("--no-snapshot", action="store_true",
+                       help="migrate without taking a snapshot first: a failed migration cannot be undone; "
+                            "asks for confirmation, refused for protected_instances")
+
     for name in ("install", "update"):
         s = cmd(name)
         build_options(s)
+        if name == "update":
+            no_snapshot(s)
         s.add_argument("--overwrite", action="store_true",
                        help="reinstall a release that exists from another commit or would be built "
                             "from a dirty tree (stops the instances running it meanwhile)")
-    cmd("activate").add_argument("--release", required=True, metavar="R",
-                                 help="the installed release to switch to (see status)")
+    s = cmd("activate")
+    s.add_argument("--release", required=True, metavar="R", help="the installed release to switch to (see status)")
+    no_snapshot(s)
     s = cmd("rollback")
     s.add_argument("--to", metavar="TS", help="the timestamp of a previous-release-TS link "
                                               "(default: the newest)")

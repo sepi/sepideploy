@@ -303,7 +303,8 @@ A snapshot contains:
 - `files/`, a copy of `var_dirs`, made with `rsync --link-dest` against the
   previous snapshot, so unchanged files are hard links;
 - `db/<alias>.dump`, a `pg_dump -Fc` of each PostgreSQL database, made as its
-  owner (2.8);
+  owner (2.8), compressed with zstd if the server's `pg_dump` is version 16
+  or later, otherwise with pg_dump's default gzip;
 - `SNAPSHOT`, which records the instance, the release linked at the time, the
   label, the time, and for each database alias its name, owner role and
   extensions;
@@ -721,8 +722,13 @@ From these declarations, the renderer derives:
   action's effect ends as planned (e.g. `StartInstance(X)` after
   `StopInstance(X)`), its undo is removed from the stack.
 - **Preflight:** the script first checks `command -v` for every command
-  needed, and, per file system, the estimated sizes against the available
-  space (`df`). The estimates come from the probe: database sizes plus `du`
+  needed, as root (`sudo sh -c 'command -v …'`), since the commands run with
+  `sudo`, whose path includes `/usr/sbin`, and, per file system, the estimated sizes against the available
+  space (`df` of the instance's directory, which may be a mount of its own,
+  and of `lib_root`). Planning already refuses an estimate that exceeds the
+  free space the probe found. A database's dump is estimated as the previous
+  snapshot's dump of it plus a quarter, or, without one, as its size in
+  PostgreSQL. The estimates come from the probe: database sizes plus `du`
   of `var_dirs` for snapshots, the snapshot's size for restores, twice the
   uploaded build for releases. If any check fails, the script stops before
   its first action.
@@ -753,6 +759,10 @@ The design guarantees the following:
   except uploads and `manage`. Probes only read.
 - Snapshot and restore take the databases from the `databases` file, not from
   the release, so they work even when the linked release is broken.
+- The one exception to the first point is `activate --no-snapshot`: it
+  migrates without a snapshot, so the migration is destructive (confirmed,
+  refused for `protected_instances`) and the plan warns that a failure
+  cannot be undone.
 - sepideploy connects to a database only as its owner, with the instance's
   own `pgpass` (2.8), never as a superuser: a command for one instance
   cannot read or change another instance's databases.
@@ -918,7 +928,7 @@ script, also before a real run) and `--yes` (4.4).
 | `prepare`                                                           | directories and permissions                                            | 3.1 |
 | `build [--ref <git ref>] [--python 3.X --glibc 2.Y [--machine M]]`  | builds a release locally, as `install` does, and stops                 | 3.2 |
 | `install [--ref <git ref>] [--overwrite] [--extra-pip-args <args>]` | builds and installs a release                                          | 3.2 |
-| `activate --release R`                                              | switches the instance to R, with snapshot and migrations               | 3.3 |
+| `activate --release R [--no-snapshot]`                              | switches the instance to R, with snapshot and migrations               | 3.3 |
 | `rollback [--to <ts>] [--restore]`                                  | switches back to a previous release, optionally restoring its snapshot | 3.4 |
 | `create-snapshot [--label L] [--stop]`                              | takes a snapshot                                                       | 3.5 |
 | `list-snapshots`                                                    | lists snapshots: id, release, size                                     | 3.5 |

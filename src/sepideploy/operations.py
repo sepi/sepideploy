@@ -182,6 +182,16 @@ def pending_migrations(st: P.State) -> tuple[str, ...]:
 
 # ---------------------------------------------------------------- snapshots
 
+def estimated_dump(st: P.State, x: str, d: dict) -> int:
+    """The previous snapshot's dump of this alias, plus a quarter for growth; without one,
+    the database's size in PostgreSQL, which (with indexes, uncompressed) is far more."""
+    snaps = st.instance(x).snapshots
+    for sid in sorted(snaps, reverse=True):
+        if d["alias"] in snaps[sid].dumps:
+            return snaps[sid].dumps[d["alias"]] * 5 // 4
+    return st.db_sizes.get(d["name"], 0)
+
+
 def snapshot_action(c: Config, st: P.State, x: str, dbs, label: str, ts: str) -> A.TakeSnapshot:
     inst = st.instance(x)
     sid = f"{ts}-{label}"
@@ -191,8 +201,18 @@ def snapshot_action(c: Config, st: P.State, x: str, dbs, label: str, ts: str) ->
     record = json.dumps({"instance": x, "release": inst.current, "label": label, "time": ts,
                          "databases": [{**d, "extensions": st.extensions.get(d["name"], [])}
                                        for d in pg(dbs)]}, indent=2)
-    size = st.du + sum(st.db_sizes.get(d["name"], 0) for d in pg(dbs))
-    return A.TakeSnapshot(x, sid, pg(dbs), inst.current, link_dest, record, size)
+    size = st.du + sum(estimated_dump(st, x, d) for d in pg(dbs))
+    check_space(c, st, x, size, f"the snapshot {sid}")
+    compress = "zstd" if (st.pg_dump_major or 0) >= 16 else None
+    return A.TakeSnapshot(x, sid, pg(dbs), inst.current, link_dest, record, size, compress)
+
+
+def check_space(c: Config, st: P.State, x: str, needed: int, what: str) -> None:
+    """Refuse while planning what the preflight would refuse on the server (4.4)."""
+    free = st.df.get(c.instance_dir(x))
+    if free is not None and needed > free:
+        raise Refused(f"{what} needs ≈{A.human(needed)} on {c.instance_dir(x)}, "
+                      f"which has {A.human(free)} free")
 
 
 def snapshot(c: Config, st: P.State, x: str, *, label: str = "manual", stop: bool = False,
@@ -242,9 +262,11 @@ def switch_actions(c: Config, st: P.State, x: str, to: str, ts: str,
         state = st.unit(n).enabled
         if state == "masked":
             continue
-        if state == "enabled" or (n == main and state in ("", "not-found")):
+        # On a first activation (no units yet) "disabled" is nobody's decision: a 1.x
+        # template elsewhere on the unit path makes systemd answer so (2.4).
+        if state == "enabled" or (n == main and (not old or state in ("", "not-found"))):
             enable.append(n)
-        elif n.endswith(".timer") and n not in old and state != "disabled":
+        elif n.endswith(".timer") and n not in old:
             new_timers.append(n)
     acts: list[A.Action] = [A.SwitchRelease(x, inst.current, to, ts),
                             A.UpdateUnits(x, to, old, templates, disable, tuple(enable))]
@@ -263,7 +285,8 @@ def switch_actions(c: Config, st: P.State, x: str, to: str, ts: str,
 
 # ---------------------------------------------------------------- activate (3.3)
 
-def activate(c: Config, st: P.State, x: str, release: str, ts: str | None = None) -> A.Plan:
+def activate(c: Config, st: P.State, x: str, release: str, ts: str | None = None,
+             no_snapshot: bool = False) -> A.Plan:
     ts = ts or timestamp()
     rec = st.releases.get(release, "missing")
     if rec == "missing":
@@ -293,21 +316,28 @@ def activate(c: Config, st: P.State, x: str, release: str, ts: str | None = None
     active = active_units(c, st, x, tuple(A.instance_unit(t, x) for t in templates))
     if active:
         acts.append(A.StopInstance(x, active))
-    snap = snapshot_action(c, st, x, dbs, f"pre-{release}", ts)
-    acts.append(snap)
-    if django:
+    snap = None if no_snapshot else snapshot_action(c, st, x, dbs, f"pre-{release}", ts)
+    if snap:
+        acts.append(snap)
+    if django and snap:
         restore = A.RestoreSnapshot(x, f"{c.snapshots_dir(x)}/{snap.id}",
                                     tuple({**d, "extensions": st.extensions.get(d["name"], [])}
                                           for d in pg(dbs)), snap.estimated_size)
         acts.append(A.MigrateDatabase(x, release, pending, (restore,)))
+    elif django:                    # the one exception to "data changes after a snapshot" (4.5)
+        acts.append(A.MigrateDatabase(x, release, pending, no_snapshot=True))
+        if pending:
+            notes.append(A.Note("warning", f"no snapshot: if one of the {len(pending)} migrations fails, the "
+                                           "database stays half migrated and sepideploy cannot undo it; "
+                                           "restore it from your own backup"))
     switch, new = switch_actions(c, st, x, release, ts, notes)
     acts += switch
     acts.append(start_action(c, st, x, new))
     if active:
         n = len(pending)
-        notes.insert(0, A.Note("downtime", f"down for: snapshot ≈{A.human(snap.estimated_size)}, "
-                                           f"{n} migration{'' if n == 1 else 's'}, start "
-                                           "(nginx shows the maintenance page)"))
+        snapshot = f"snapshot ≈{A.human(snap.estimated_size)}, " if snap else ""
+        notes.insert(0, A.Note("downtime", f"down for: {snapshot}{n} migration{'' if n == 1 else 's'}, "
+                                           "start (nginx shows the maintenance page)"))
     return A.Plan(acts, notes=notes)
 
 
@@ -340,7 +370,9 @@ def restore_actions(c: Config, st: P.State, x: str, source: str, sid: str,
     active = active_units(c, st, x)
     if active:
         acts.append(A.StopInstance(x, active))
-    acts.append(snapshot_action(c, st, x, inst.databases or (), "pre-restore", ts))
+    pre = snapshot_action(c, st, x, inst.databases or (), "pre-restore", ts)
+    check_space(c, st, x, pre.estimated_size + snap.size, f"the pre-restore snapshot and the restore of {sid}")
+    acts.append(pre)
     acts.append(A.RestoreSnapshot(x, f"{c.snapshots_dir(source)}/{sid}", tuple(restore_dbs), snap.size))
     target_release = rel if relink else inst.current
     if target_release and "post_restore" in st.manage.get("commands", (1, ""))[1].split():
@@ -430,7 +462,7 @@ def invariant_violations(c: Config, plan: A.Plan) -> list[str]:
         elif isinstance(a, A.TakeSnapshot):
             snapshotted.add(a.instance)
         elif isinstance(a, (A.RestoreSnapshot, A.MigrateDatabase)):
-            if a.instance not in snapshotted:
+            if a.instance not in snapshotted and not getattr(a, "no_snapshot", False):
                 problems.append(f"{type(a).__name__}({a.instance}) without a snapshot")
         for p in script_paths(a.render(c)):
             if not any(p == r or p.startswith(r.rstrip("/") + "/") for r in c.roots) \

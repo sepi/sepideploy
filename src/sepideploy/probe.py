@@ -39,6 +39,7 @@ class Snapshot:
     id: str
     size: int
     record: dict | None
+    dumps: dict[str, int] = field(default_factory=dict)     # alias -> size of db/<alias>.dump
 
 
 @dataclass
@@ -68,6 +69,7 @@ class State:
     extensions: dict[str, list[str]] = field(default_factory=dict)
     pgpass: str = ""                # the instance's pgpass: "present", "missing", or "" (not probed)
     pgpass_mode: str = ""           # its mode in octal, e.g. "600"
+    pg_dump_major: int | None = None    # e.g. 16: zstd from 16 on
     logins: dict[str, dict] = field(default_factory=dict)   # database -> {owner, port, ok, error} (2.8)
     any_databases: dict[str, list[dict]] = field(default_factory=dict)
     du: int = 0
@@ -329,7 +331,7 @@ class Instances(Query):
     extra: str | None = None
     fields = ("instances", "instance.current", "instance.previous", "instance.units",
               "instance.databases", "instance.snapshots", "instance.server_block",
-              "instance.snippet", "instance.include", "any_databases")
+              "instance.snippet", "instance.include", "any_databases", "instance.snapshots.dumps")
 
     def summary(self):
         return "read the instances: release links, units, database inventory, nginx files, snapshots"
@@ -350,6 +352,8 @@ class Instances(Query):
               "-path", lit(f"{c.var_root}/*/snapshots/*"), "-exec du -sbl {} +"),
             q("snapshots.records", tar_of(f"find {vr} -mindepth 4 -maxdepth 4 -type f "
                                           f"-path {pattern(c.var_root + '/*/snapshots/*/SNAPSHOT')}", root=True)),
+            q("snapshots.dumps", "sudo", "find", vr, "-mindepth 5 -maxdepth 5 -type f",
+              "-path", lit(f"{c.var_root}/*/snapshots/*/db/*.dump"), "-printf '%s\\t%p\\n'"),
         ]
 
     def parse(self, res, st, c):
@@ -417,6 +421,14 @@ class Instances(Query):
             except ValueError:
                 record = None
             st.instance(x).snapshots[sid] = Snapshot(sid, size_of[path], record)
+        dumps = found(res, st, "snapshots.dumps")
+        for line in dumps.lines if dumps else []:
+            size, _, path = line.partition("\t")
+            p = PurePosixPath(path)                     # …/<instance>/snapshots/<sid>/db/<alias>.dump
+            x, sid = p.parents[3].name, p.parents[1].name
+            snap = st.instances[x].snapshots.get(sid) if x in names else None
+            if snap is not None and size.isdigit():
+                snap.dumps[p.stem] = int(size)
 
 
 def for_instances(c: Config, extra: str | None, body: list[str]) -> list[str]:
@@ -511,14 +523,15 @@ class Logins(Query):
     A loop: one login per line of the file.
     """
     instance: str
-    fields = ("pgpass", "pgpass_mode", "logins", "db_sizes", "extensions")
+    fields = ("pgpass", "pgpass_mode", "logins", "db_sizes", "extensions", "pg_dump_major")
 
     def summary(self):
         return "log in to the instance's databases as their owners (pgpass): sizes, extensions"
 
     def render(self, c):
         f = lit(c.pgpass(self.instance))
-        return [q("pgpass.mode", "sudo", "stat", "-c", "%a", f),
+        return [q("pg.version", "pg_dump", "--version"),
+                q("pgpass.mode", "sudo", "stat", "-c", "%a", f),
                 "while IFS=: read -r host port db user rest; do",
                 '    [ -n "$db" ] && [ "$db" != "*" ] || continue',
                 '    [ "$port" = "*" ] || [ -z "$port" ] && port=5432',
@@ -530,6 +543,10 @@ class Logins(Query):
                 f"done < <(sudo grep -v '^[[:space:]]*#' {f} 2>/dev/null)"]
 
     def parse(self, res, st, c):
+        version = need(res, st, "pg.version")       # "pg_dump (PostgreSQL) 16.4"
+        if version is not None and version.ok:
+            major = version.stdout.split()[-1].split(".")[0] if version.stdout.split() else ""
+            st.pg_dump_major = int(major) if major.isdigit() else None
         mode = need(res, st, "pgpass.mode")
         if mode is None:
             return
@@ -551,7 +568,8 @@ class Logins(Query):
 
 @dataclass(frozen=True)
 class Sizes(Query):
-    """du of the instance's var_dirs; free space on lib_root and var_root."""
+    """du of the instance's var_dirs; free space for releases (lib_root) and where the
+    instance's data and snapshots go (its own directory, which may be a mount of its own)."""
     instance: str
     fields = ("du", "df")
 
@@ -561,7 +579,7 @@ class Sizes(Query):
     def render(self, c):
         dirs = [f"{c.instance_dir(self.instance)}/{d}" for d in c.var_dirs]
         return ([q("sizes.du", "sudo", "du", "-scb", *map(lit, dirs))] if dirs else []) + \
-               [q("sizes.df", "df", "--output=avail", "-B1", lit(c.lib_root), lit(c.var_root))]
+               [q("sizes.df", "df", "--output=avail", "-B1", lit(c.lib_root), lit(c.instance_dir(self.instance)))]
 
     def parse(self, res, st, c):
         if c.var_dirs:
@@ -576,7 +594,7 @@ class Sizes(Query):
         if df is not None:
             values = df.lines[1:]                 # after the "Avail" header
             if len(values) == 2 and all(v.strip().isdigit() for v in values):
-                st.df = {c.lib_root: int(values[0]), c.var_root: int(values[1])}
+                st.df = {c.lib_root: int(values[0]), c.instance_dir(self.instance): int(values[1])}
             else:
                 st.errors["sizes.df"] = f"unexpected output: {df.stdout.strip()!r}"
         elif "sizes.df" not in st.errors:

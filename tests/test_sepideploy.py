@@ -73,6 +73,7 @@ NO_SUCH = "No such file or directory"
 def probe_output(*, current=None, previous=None, units_file=None, unit_states=None,
                  databases=None, snapshots=None, releases=("v1-py311", "v2-py311"),
                  server_block=False, snippet=False, include=False, manage=True, login="0",
+                 pg_version="15.8", dumps=None,
                  migrate_plan="Planned operations:\nalerts.0012_x\n    Add field\n") -> str:
     """The probe's output for one instance X, as frames, from a description of the server."""
     rd, d = C.releases_dir, C.instance_dir(X)
@@ -103,7 +104,9 @@ def probe_output(*, current=None, previous=None, units_file=None, unit_states=No
     snaps = snapshots or {}
     out += [frame("snapshots.sizes", "".join(f"1500000\t{C.snapshots_dir(X)}/{sid}\n" for sid in snaps)),
             frame("snapshots.records", tar({f"{C.snapshots_dir(X)}/{sid}/SNAPSHOT": json.dumps(rec)
-                                            for sid, rec in snaps.items()}))]
+                                            for sid, rec in snaps.items()})),
+            frame("snapshots.dumps", "".join(f"{size}\t{C.snapshots_dir(X)}/{sid}/db/{alias}.dump\n"
+                                             for (sid, alias), size in (dumps or {}).items()))]
     for name, (enabled, active) in (unit_states or {}).items():
         out += [frame(f"unit.enabled:{name}", enabled + "\n", 0 if enabled == "enabled" else 1),
                 frame(f"unit.active:{name}", active + "\n", 0 if active == "active" else 3)]
@@ -113,6 +116,7 @@ def probe_output(*, current=None, previous=None, units_file=None, unit_states=No
         out.append(frame(f"manage.bin:{name}", "", 0 if manage else 1))
         if manage:
             out.append(frame(f"manage:{name}", text))
+    out.append(frame("pg.version", f"pg_dump (PostgreSQL) {pg_version}\n"))
     if login is None:
         out.append(frame("pgpass.mode", "", 1, f"stat: cannot stat '{C.pgpass(X)}': {NO_SUCH}"))
     else:
@@ -246,7 +250,7 @@ class ProbeTest(unittest.TestCase):
 
     def test_probes_are_read_only(self):
         """Every command of a probe is on the allowlist (4.3, 4.8)."""
-        allowed = {"python3", "find", "bash", "test", "grep", "systemctl", "df", "du", "stat", "psql"}
+        allowed = {"python3", "find", "bash", "test", "grep", "systemctl", "df", "du", "stat", "psql", "pg_dump"}
         text = P.render_probe(self.all_queries(), C)
         self.assertTrue(text.startswith(P.PREAMBLE))
         body = text[len(P.PREAMBLE):]
@@ -297,6 +301,8 @@ class ProbeTest(unittest.TestCase):
             snap = Path(c.snapshots_dir(X), "20261101T000000Z-manual")
             snap.mkdir(parents=True)
             (snap / "SNAPSHOT").write_text(json.dumps({"release": "v1-py311", "databases": [PG_DB]}))
+            (snap / "db").mkdir()
+            (snap / "db" / "default.dump").write_bytes(b"x" * 1234)
             other = Path(c.instance_dir("other.example.org"))   # another app's instance
             other.mkdir()
             (other / "databases").write_text(json.dumps([{**PG_DB, "name": "other_db"}]))
@@ -322,7 +328,7 @@ class ProbeTest(unittest.TestCase):
             self.assertNotIn("other.example.org", st.instances)        # not this app's instance
             self.assertEqual(st.incoming, [c.incoming_dir("v3-py311")])
             s = i.snapshots["20261101T000000Z-manual"]
-            self.assertEqual((s.record["release"], s.size > 0), ("v1-py311", True))
+            self.assertEqual((s.record["release"], s.size > 0, s.dumps), ("v1-py311", True, {"default": 1234}))
 
     def test_a_fresh_server_has_nothing_and_no_errors(self):
         with tempfile.TemporaryDirectory() as d:
@@ -402,6 +408,67 @@ class ActivateTest(unittest.TestCase):
         self.assertFalse(of(plan, A.NginxConfig)[-1].create_server_block)
         self.assertEqual([n.kind for n in plan.notes][:1], ["downtime"])
         self.assertEqual(O.invariant_violations(C, plan), [])
+
+    def test_first_activation_beside_1x_templates(self):
+        """1.x templates elsewhere make systemd call the new units "disabled": nobody's
+        decision on a first activation, so the site is enabled and every timer is hinted."""
+        units = [u(t) for t in UNITS]
+        st = state(unit_states={n: ("disabled", "inactive") for n in units})
+        plan = O.activate(C, st, X, "v2-py311", ts=TS)
+        self.assertEqual(of(plan, A.UpdateUnits)[0].enable, (MAIN,))
+        hint = next(n for n in plan.notes if n.kind == "hint")
+        self.assertIn("send_mail, sync", hint.text)
+        self.assertIn(MAIL_TIMER, hint.detail)
+        later = state(current="v1-py311", units_file=units,
+                      unit_states={n: ("disabled", "inactive") for n in units})
+        self.assertEqual(of(O.activate(C, later, X, "v2-py311", ts=TS), A.UpdateUnits)[0].enable, ())
+
+    def test_space_is_checked_where_the_snapshot_goes(self):
+        st = state(current="v1-py311", units_file=[MAIN], databases=[PG_DB],
+                   unit_states={MAIN: ("enabled", "active")})
+        st.df[C.instance_dir(X)] = 1_000_000            # less than ≈1.4 MB
+        st.df[C.var_root] = 10 ** 12                    # var_root's own filesystem does not count
+        with self.assertRaisesRegex(O.Refused, f"needs ≈1.4 MB on {re.escape(C.instance_dir(X))}, "
+                                               "which has 976.6 KB free"):
+            O.activate(C, st, X, "v2-py311", ts=TS)
+        st.df[C.instance_dir(X)] = 10 ** 12
+        text = render.script([], O.activate(C, st, X, "v2-py311", ts=TS).actions, C)
+        self.assertIn(f"df --output=avail -B1 {C.instance_dir(X)} ", text)       # the preflight too
+
+    def test_no_snapshot_is_a_confirmed_exception(self):
+        st = state(current="v1-py311", units_file=[MAIN], databases=[PG_DB],
+                   unit_states={MAIN: ("enabled", "active")})
+        plan = O.activate(C, st, X, "v2-py311", ts=TS, no_snapshot=True)
+        self.assertEqual(of(plan, A.TakeSnapshot), [])
+        migrate = of(plan, A.MigrateDatabase)[0]
+        self.assertEqual((migrate.on_failure, plan.destructive), ((), [migrate]))     # confirmed
+        self.assertIn("no snapshot, a failure cannot be undone", migrate.summary())
+        self.assertTrue(any(n.kind == "warning" and "half migrated" in n.text for n in plan.notes))
+        self.assertTrue(next(n for n in plan.notes if n.kind == "downtime").text.startswith("down for: 1 migration"))
+        self.assertEqual(O.invariant_violations(C, plan), [])
+        calm = O.activate(C, state(current="v1-py311", databases=[PG_DB], migrate_plan="Planned operations:\n"
+                                   "  No planned migration operations.\n"), X, "v2-py311", ts=TS, no_snapshot=True)
+        self.assertEqual(calm.destructive, [])          # nothing pending: nothing at risk
+        from sepideploy import cli
+        self.assertTrue(cli.parser().parse_args(["activate", "-i", X, "--release", "v2", "--no-snapshot"]).no_snapshot)
+
+    def test_dumps_use_zstd_from_postgresql_16(self):
+        for version, compress in (("15.8", None), ("16.4", "zstd"), ("17.0", "zstd")):
+            st = state(current="v1-py311", databases=[PG_DB], pg_version=version)
+            snap = of(O.activate(C, st, X, "v2-py311", ts=TS), A.TakeSnapshot)[0]
+            self.assertEqual(snap.compress, compress, version)
+            text = "\n".join(snap.render(C))
+            self.assertEqual("--compress=zstd" in text, compress == "zstd")
+
+    def test_dumps_are_estimated_from_the_previous_snapshot(self):
+        sid = "20261101T000000Z-pre-v1-py311"
+        base = dict(current="v1-py311", databases=[PG_DB],
+                    snapshots={sid: {"release": "v1-py311", "databases": [PG_DB]}})
+        first = of(O.activate(C, state(**base), X, "v2-py311", ts=TS), A.TakeSnapshot)[0]
+        self.assertEqual(first.estimated_size, 500000 + 1000000)        # du + size in PostgreSQL
+        later = of(O.activate(C, state(**base, dumps={(sid, "default"): 400000}), X, "v2-py311", ts=TS),
+                   A.TakeSnapshot)[0]
+        self.assertEqual(later.estimated_size, 500000 + 500000)         # du + previous dump * 5/4
 
     def test_masked_unit_is_not_touched(self):
         st = state(current="v1-py311", units_file=[MAIN, MAIL_TIMER],
@@ -1104,6 +1171,21 @@ class RenderTest(unittest.TestCase):
         word = render.double_quoted('a "b" $x `y` \\')
         out = subprocess.run(["bash", "-c", f"printf %s {word}"], capture_output=True, text=True).stdout
         self.assertEqual(out, 'a "b" $x `y` \\')
+
+    def test_preflight_finds_sbin_commands_like_sudo_does(self):
+        """nginx in /usr/sbin: not on the ssh user's PATH, but on sudo's secure_path."""
+        with tempfile.TemporaryDirectory() as d:
+            sbin, bin_dir = Path(d, "sbin"), Path(d, "bin")
+            sbin.mkdir()
+            bin_dir.mkdir()
+            (sbin / "nginx").write_text("#!/bin/sh\n")
+            (bin_dir / "sudo").write_text(f'#!/bin/sh\nPATH="{sbin}:$PATH" exec "$@"\n')
+            for f in (sbin / "nginx", bin_dir / "sudo"):
+                f.chmod(0o755)
+            check = render.preflight([A.NginxConfig(X, "r", "", False, False)], C)
+            r = subprocess.run(["bash", "-c", "\n".join(check)], capture_output=True, text=True,
+                               env={"PATH": f"{bin_dir}:/usr/bin:/bin"})
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
 
     def test_trap_stack(self):
         acts = [A.StopInstance(X, (MAIN,)), A.SwitchRelease(X, "a", "b", TS), A.StartInstance(X, (MAIN,))]

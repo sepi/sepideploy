@@ -384,6 +384,7 @@ class TakeSnapshot(Action):
     link_dest: str | None
     record: str                     # SNAPSHOT contents (JSON)
     estimated_size: int = 0
+    compress: str | None = None     # pg_dump --compress, e.g. "zstd" (PostgreSQL 16 on)
 
     def summary(self):
         n = len(self.databases)
@@ -397,7 +398,9 @@ class TakeSnapshot(Action):
         lines = [sh(["mkdir", "-p", "-m", "0700", f"{snap}/db", f"{snap}/files"])]
         for d in self.databases:
             dump = f"{snap}/db/{d['alias']}.dump"
-            lines.append(sh(["pg_dump", "-Fc", *as_owner(d), "-f", dump], env=pgpass_env(c, self.instance)))
+            compress = [f"--compress={self.compress}"] if self.compress else []    # else gzip, the default
+            lines.append(sh(["pg_dump", "-Fc", *compress, *as_owner(d), "-f", dump],
+                            env=pgpass_env(c, self.instance)))
         rsync = ["rsync", "-a"]
         if self.link_dest:
             rsync.append(f"--link-dest={c.snapshots_dir(self.instance)}/{self.link_dest}/files")
@@ -413,7 +416,7 @@ class TakeSnapshot(Action):
         return ("rsync", "sha256sum") + (("pg_dump",) if self.databases else ())
 
     def space(self, c):
-        return [(c.var_root, self.estimated_size)]
+        return [(c.instance_dir(self.instance), self.estimated_size)]
 
 
 @dataclass(frozen=True)
@@ -446,7 +449,7 @@ class RestoreSnapshot(Action):
         return ("rsync",) + (("pg_restore", "psql") if self.databases else ())
 
     def space(self, c):
-        return [(c.var_root, self.snapshot_size)]
+        return [(c.instance_dir(self.instance), self.snapshot_size)]
 
 
 # Entries of `pg_restore -l` that the restore leaves out (3.5).
@@ -511,11 +514,17 @@ class MigrateDatabase(Action):
     release: str
     pending: tuple[str, ...]
     on_failure: tuple[Action, ...] = ()
+    no_snapshot: bool = False       # activate --no-snapshot: nothing to restore if it fails
     runs_app_code = True
+
+    @property
+    def destructive(self):
+        return self.no_snapshot and bool(self.pending)
 
     def summary(self):
         pending = f"{len(self.pending)} pending" if self.pending else "nothing pending"
-        return f"migrate database with {self.release} ({pending})"
+        unprotected = "; no snapshot, a failure cannot be undone" if self.destructive else ""
+        return f"migrate database with {self.release} ({pending}{unprotected})"
 
     def details(self):
         return [", ".join(self.pending)] if self.pending else []
