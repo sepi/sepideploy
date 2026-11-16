@@ -190,11 +190,17 @@ def not_pure_message(wheel: str, req: str, python: str, machine: str) -> str:
             f"the server's Python (e.g. `uv venv --python {python}`).")
 
 
+def local_release_dir(c: Config, release: str) -> Path:
+    """dist/releases/<id> of the project, absolute: with --ref the build's commands run
+    in a temporary worktree, where a relative path would point into that worktree."""
+    return (Path(c.project_dir) / "dist" / "releases" / release).resolve()
+
+
 def build(c: Config, rid: ReleaseId, server: tuple[str, str, str, str], workdir: Path,
           console=None) -> Build:
     """The build (3.2); `console` shows its commands and, muted, their output (4.7)."""
     major, minor, machine, glibc = server
-    out = Path(c.project_dir) / "dist" / "releases" / rid.id
+    out = local_release_dir(c, rid.id)
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)

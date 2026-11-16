@@ -182,6 +182,13 @@ class BuildHelpersTest(unittest.TestCase):
         self.assertEqual(index, ["django==5.0"])
         self.assertEqual(direct, ["mnhn-client @ git+https://example.org/x.git@abc"])
 
+    def test_build_dir_is_absolute(self):
+        """With --ref, pip runs in a temporary worktree: -w must not be relative to it."""
+        from sepideploy.build import local_release_dir
+        d = local_release_dir(config(project_dir="."), "v1-py311")
+        self.assertTrue(d.is_absolute())
+        self.assertEqual(d, Path.cwd() / "dist" / "releases" / "v1-py311")
+
     def test_platforms(self):
         plats = manylinux_platforms("x86_64", "2.36")
         self.assertEqual(plats[0], "manylinux_2_36_x86_64")
