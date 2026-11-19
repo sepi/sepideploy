@@ -162,6 +162,8 @@ def facts(c: Config, st: P.State, areas: tuple[str, ...], x: str,
             out.append(Fact("django", f"check {'ok' if rc == 0 else 'FAILED'}; "
                                       f"{len(pending)} migration{'' if len(pending) == 1 else 's'} pending",
                             rc != 0))
+        elif release and not st.releases.get(release):
+            out.append(Fact("django", f"unknown: {release} is not installed", True))
         else:
             where = release or "the current release"
             out.append(Fact("django", f"no manage in {where} (not a Django app)"))

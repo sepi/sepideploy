@@ -796,6 +796,13 @@ class FactsTest(unittest.TestCase):
         self.assertEqual(f["django"], "check ok; 1 migration pending")
         self.assertIn("includes sepideploy's config", f["nginx"])
 
+    def test_django_fact_of_a_release_not_installed(self):
+        from sepideploy.report import facts
+        (f,) = facts(C, state(manage=False, releases=("v1-py311",)), ("django",), X, "v2-py311")
+        self.assertEqual((f.text, f.problem), ("unknown: v2-py311 is not installed", True))
+        (f,) = facts(C, state(manage=False), ("django",), X, "v2-py311")
+        self.assertEqual(f.text, "no manage in v2-py311 (not a Django app)")
+
     def test_failed_logins_are_reported(self):
         from sepideploy.report import facts
         for kw, text in (({"login": "2"}, "login FAILED"), ({"login": None}, "no pgpass")):
