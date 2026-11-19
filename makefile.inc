@@ -72,16 +72,32 @@ dist/transitive_dependencies: requirements.txt
 
 # Create the .whl package (and dist/build file used for make to know when to rebuild)
 # collectstatic only runs if the project looks like a Django app (has manage.py).
+# Old wheels of the app itself are removed first: update installs the app by
+# name from dist/packages, and pip would pick the highest version there. pip's
+# in-tree build/ dir is removed too, or files deleted from the source keep
+# being shipped.
 .PHONY: build
 build: dist/build
-dist/build : $(python_sources) pyproject.toml MANIFEST.in dist/transitive_dependencies
+dist/build : $(python_sources) pyproject.toml MANIFEST.in dist/transitive_dependencies dist/version
 	. venv/bin/activate
 	if [ -f $(app_name)/manage.py ]; then
 		cd $(app_name) && python3 manage.py collectstatic --no-input
 		cd -
 	fi
+	rm -rf build
+	rm -f dist/packages/$(subst -,_,$(app_name))-*.whl
 	python3 -m pip wheel . -w dist/packages
 	touch dist/build
+
+# git's description of HEAD; rewritten only when it changes, so tagging a
+# commit triggers a rebuild for apps that take their version from git
+# (e.g. setuptools-scm) without rebuilding on every make run.
+.PHONY: FORCE
+FORCE:
+dist/version: FORCE
+	mkdir -p dist
+	v=$$(git describe --tags --always --dirty 2>/dev/null || echo unknown)
+	[ "$$(cat $@ 2>/dev/null)" = "$$v" ] || echo "$$v" > $@
 
 # Does the initial preparation and installation on server
 # nginx.conf is only shipped/configured if the project has one.
@@ -100,7 +116,7 @@ dist/prepared : dist/build
 # Install the package and transitive dependencies on the target machine, then restart
 .PHONY: update
 update: dist/prepared dist/build
-	rsync -r dist/packages $(install_host):$(tmp_dir)/
+	rsync -r --delete dist/packages $(install_host):$(tmp_dir)/
 	ssh $(install_host) "sudo bash -s '$(app_name)' '$(instance_name)' '$(share_root)' '$(https_proxy)' '$(no_proxy)' $(pip_args)" < sepideploy/deploy_update.sh
 	$(MAKE) restart
 
