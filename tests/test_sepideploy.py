@@ -636,6 +636,13 @@ class RollbackRestoreTest(unittest.TestCase):
             O.snapshot(C, st, X, ts=TS)
         self.assertEqual(O.invariant_violations(C, O.snapshot(C, st, X, stop=True, ts=TS)), [])
 
+    def test_sqlite_engines(self):
+        for engine in ("django.db.backends.sqlite3", "django.contrib.gis.db.backends.spatialite"):
+            st = P.State(manage={"databases": (0, json.dumps(
+                {"default": {"ENGINE": engine, "NAME": "/x/db.sqlite3"}}))})
+            self.assertEqual(O.databases_from_settings(C, st, X),
+                             ({"alias": "default", "engine": "sqlite", "path": "/x/db.sqlite3"},))
+
 
 class CleanupTest(unittest.TestCase):
     def test_keeps_linked_and_newest(self):

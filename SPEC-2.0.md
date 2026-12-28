@@ -327,7 +327,7 @@ An app counts as a Django app if its release has `bin/<app_name>-manage`.
   with `manage shell -c`. It records, for each alias:
   - for PostgreSQL (`postgresql` and `postgis` engines): the database name,
     the owner role (`USER`) and the port (`PORT`, default 5432);
-  - for SQLite: the path; the file itself is covered by `var_dirs`.
+  - for SQLite (`sqlite3` and `spatialite` engines): the path; the file itself is covered by `var_dirs`.
 
   The file is refused if a PostgreSQL `HOST` is not local (empty,
   `localhost`, `127.0.0.1`, `::1`, or a socket directory), if another

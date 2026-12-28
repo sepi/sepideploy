@@ -20,6 +20,7 @@ class Refused(Exception):
 
 LOCAL_HOSTS = ("", "localhost", "127.0.0.1", "::1")
 PG_ENGINES = ("postgresql", "postgis")
+SQLITE_ENGINES = ("sqlite", "spatialite")     # GeoDjango's "spatialite" does not contain "sqlite"
 
 
 def timestamp(now: _dt.datetime | None = None) -> str:
@@ -136,7 +137,7 @@ def databases_from_settings(c: Config, st: P.State, x: str) -> tuple[dict, ...]:
                      "port": str(d.get("PORT") or "5432")}
             check_login(c, st, x, entry)
             result.append(entry)
-        elif "sqlite" in engine:
+        elif any(e in engine for e in SQLITE_ENGINES):
             result.append({"alias": alias, "engine": "sqlite", "path": d.get("NAME", "")})
         else:
             raise Refused(f"database {alias}: engine {engine} is not supported")
