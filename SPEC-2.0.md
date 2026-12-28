@@ -446,7 +446,8 @@ for it:
      requirements: pip resolves them for the server's Python and platform
      against only these wheels, installing nothing (`pip install --dry-run
      --no-index`), and names a missing one, such as a setuptools that
-     pip-compile left out;
+     pip-compile left out; a dependency's requirement given as a URL
+     (`foo @ git+https://…`) is checked by name only;
    - it copies the unit templates and `nginx.conf`, and refuses other files
      named `*@.service` or `*@.timer` and placeholders other than
      `@instance@`;

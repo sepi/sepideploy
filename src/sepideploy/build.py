@@ -7,6 +7,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -150,6 +152,27 @@ def target_options(major: str, minor: str, machine: str, glibc: str) -> list[str
     return opts
 
 
+DIRECT_RE = re.compile(rb"^(Requires-Dist: [^@;\r\n]+?) @ [^\s;]+", re.M)
+
+
+def without_urls(wheel: Path, dest: Path) -> None:
+    """The wheel at `dest`, with direct references among its requirements (`foo @ git+https://…`)
+    reduced to their names. pip never accepts another source for such a requirement, not even
+    the wheel built from that URL."""
+    if not zipfile.is_zipfile(wheel):       # pip will say what is wrong with it
+        dest.symlink_to(wheel.resolve())
+        return
+    with zipfile.ZipFile(wheel) as z:
+        metadata = next((n for n in z.namelist() if re.fullmatch(r"[^/]+\.dist-info/METADATA", n)), None)
+        text = z.read(metadata) if metadata else b""
+        if not DIRECT_RE.search(text.split(b"\n\n", 1)[0]):
+            dest.symlink_to(wheel.resolve())
+            return
+        with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as out:
+            for item in z.infolist():
+                out.writestr(item, DIRECT_RE.sub(rb"\1", text) if item.filename == metadata else z.read(item))
+
+
 def check_complete(py: str, out: Path, app_wheel: str, target: list[str], workdir: Path,
                    console=None) -> None:
     """The dependency wheels must satisfy each other's requirements for the server (3.2).
@@ -157,11 +180,20 @@ def check_complete(py: str, out: Path, app_wheel: str, target: list[str], workdi
     pip resolves them for the server's Python and platform against only these
     wheels, without installing anything. The app wheel is left out: its
     requirements are the entries of requirements.txt, each already a wheel here,
-    and may be direct URLs that pip would fetch.
+    and may be direct URLs that pip would fetch. Direct URLs among the
+    dependencies' own requirements are checked by name only.
     """
-    deps = sorted(str(p) for p in out.glob("*.whl") if p.name != app_wheel)
-    if not deps:
+    wheels = sorted(p for p in out.glob("*.whl") if p.name != app_wheel)
+    if not wheels:
         return
+    with tempfile.TemporaryDirectory(prefix="sepideploy-") as tmp:
+        for w in wheels:
+            without_urls(w, Path(tmp) / w.name)
+        _check_resolves(py, Path(tmp), target, workdir, console)
+
+
+def _check_resolves(py: str, out: Path, target: list[str], workdir: Path, console) -> None:
+    deps = sorted(str(p) for p in out.glob("*.whl"))
     cmd = [py, "-m", "pip", "install", "--dry-run", "--ignore-installed", "--no-index",
            "--find-links", str(out), "--disable-pip-version-check", "-q", *target, *deps]
     try:

@@ -1239,6 +1239,45 @@ class BuildCommandTest(unittest.TestCase):
         self.assertIn("allow-unsafe = true", str(e.exception))
 
 
+class UrlRequirementsTest(unittest.TestCase):
+    """A dependency that requires another one by URL (django-shop → django-angular)."""
+
+    def wheel(self, d: str, name: str, *requires: str) -> Path:
+        import zipfile
+        p = Path(d) / f"{name}-1.0-py3-none-any.whl"
+        info = f"{name}-1.0.dist-info"
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr(f"{info}/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n" +
+                       "".join(f"Requires-Dist: {r}\n" for r in requires) + "\nSee foo @ https://x\n")
+            z.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+            z.writestr(f"{info}/RECORD", "")
+        return p
+
+    def test_urls_are_reduced_to_names(self):
+        import zipfile
+        from sepideploy.build import without_urls
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as e:
+            w = self.wheel(d, "shop", 'angular @ git+https://example.org/a ; python_version > "3"', "six>=1")
+            without_urls(w, Path(e) / w.name)
+            text = zipfile.ZipFile(Path(e) / w.name).read("shop-1.0.dist-info/METADATA").decode()
+            self.assertIn('Requires-Dist: angular ; python_version > "3"\nRequires-Dist: six>=1\n', text)
+            plain = self.wheel(d, "plain", "six>=1")
+            without_urls(plain, Path(e) / plain.name)
+            self.assertTrue((Path(e) / plain.name).is_symlink())
+
+    def test_resolves_with_the_wheel_or_names_it_missing(self):
+        import sys
+        from sepideploy import build as B
+        if subprocess.run([sys.executable, "-m", "pip", "--version"], capture_output=True).returncode:
+            self.skipTest("no pip")
+        with tempfile.TemporaryDirectory() as d:
+            self.wheel(d, "shop", "angular @ git+https://example.org/a")
+            with self.assertRaisesRegex(B.BuildError, "angular .*is not pinned"):
+                B.check_complete(sys.executable, Path(d), "app.whl", [], Path(d))
+            self.wheel(d, "angular")
+            B.check_complete(sys.executable, Path(d), "app.whl", [], Path(d))
+
+
 class WithoutWheelTest(unittest.TestCase):
     OUTPUT = ("ERROR: Ignored the following yanked versions: 2.0b1, 2.0.0, 2.0.1\n"
               "ERROR: Could not find a version that satisfies the requirement svglib==1.5.1 "
